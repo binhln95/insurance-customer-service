@@ -1,0 +1,39 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "CustomerService.Api (Debug)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "build",
+      "program": "${workspaceFolder}/src/CustomerService.Api/bin/Debug/net8.0/CustomerService.Api.dll",
+      "args": [],
+      "cwd": "${workspaceFolder}/src/CustomerService.Api",
+      "stopAtEntry": false,
+      "serverReadyAction": {
+        "action": "openExternally",
+        "pattern": "\\bNow listening on:\\s+(https?://\\S+)",
+        "uriFormat": "%s/graphql/"
+      },
+      "env": {
+        // Lets the net8.0 app run when only a newer .NET runtime (e.g. 10) is installed.
+        "DOTNET_ROLL_FORWARD": "Major",
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "ASPNETCORE_URLS": "http://localhost:5001",
+        "Database__ApplyMigrationsOnStartup": "true"
+      }
+    },
+    {
+      "name": "CustomerService.Api (C# Dev Kit)",
+      "type": "dotnet",
+      "request": "launch",
+      "projectPath": "${workspaceFolder}/src/CustomerService.Api/CustomerService.Api.csproj",
+      "launchConfigurationId": "TargetFramework=;http"
+    },
+    {
+      "name": "Attach to process",
+      "type": "coreclr",
+      "request": "attach"
+    }
+  ]
+}

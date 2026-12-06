@@ -1,0 +1,52 @@
+# Local stack: Customer API + its own PostgreSQL.
+#
+#   docker compose up --build          # API on http://localhost:5001/graphql, Postgres on localhost:15432
+#   docker compose up -d customer-db   # database only, for `dotnet run` / F5
+#
+# Host ports follow the platform convention (customer 5001). Postgres is published on 15432
+# so it can run next to the Identity service's database on 5432.
+
+services:
+  customer-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: insurance-customer-api
+    restart: unless-stopped
+    ports:
+      - "5001:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      # "customer-db" is the database service below, reached over the compose network (not localhost).
+      ConnectionStrings__CustomerDb: "Host=customer-db;Port=5432;Database=customer;Username=postgres;Password=postgres"
+      Database__ApplyMigrationsOnStartup: "true"
+      # Every bearer token is checked by the Identity service ({Authority}/connect/introspect). Default: Identity on
+      # the host (dotnet run, or its own docker-compose) on its conventional port 5007. Override with IDENTITY_AUTHORITY.
+      # The client id/secret come from appsettings.Development.json (seeded by Identity in development).
+      IdentityService__Authority: "${IDENTITY_AUTHORITY:-http://host.docker.internal:5007}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # needed on Linux; harmless on macOS/Windows
+    depends_on:
+      customer-db:
+        condition: service_healthy
+
+  customer-db:
+    image: postgres:16-alpine
+    container_name: insurance-customer-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: customer
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "15432:5432"
+    volumes:
+      - customer-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d customer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  customer-db-data:
