@@ -1,10 +1,9 @@
 using System.Text.Json;
 using FluentAssertions;
-using Microsoft.AspNetCore.TestHost;
 
 namespace CustomerService.IntegrationTests.Api;
 
-/// <summary>End-to-end: GraphQL request -> token checked by Identity (introspection) + permission policy -> MediatR -> domain -> Postgres.</summary>
+/// <summary>End-to-end: GraphQL request -> JWT (keys from Identity) + permission policy -> MediatR -> domain -> Postgres.</summary>
 public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<CustomerApiFactory>
 {
     private const string CustomerFields = """
@@ -22,7 +21,7 @@ public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<Cu
 
     private readonly Guid _tenant = Guid.NewGuid();
 
-    private GraphQLClient Admin => factory.GraphQL(factory.Identity.SignIn(_tenant, FakeIdentityService.AllCustomerPermissions));
+    private GraphQLClient Admin => factory.GraphQL(TestTokens.For(_tenant, TestTokens.AllCustomerPermissions));
 
     private static object RegisterInput(string? email = null, object? address = null) => new
     {
@@ -145,7 +144,7 @@ public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<Cu
         await Admin.SendAsync(
             """mutation($input: DeactivateCustomerInput!) { deactivateCustomer(input: $input) { id } }""",
             new { input = new { customerId = inactiveId, reason = "Duplicate record" } });
-        await factory.GraphQL(factory.Identity.SignIn(Guid.NewGuid(), FakeIdentityService.AllCustomerPermissions))
+        await factory.GraphQL(TestTokens.For(Guid.NewGuid(), TestTokens.AllCustomerPermissions))
             .SendAsync(RegisterMutation, RegisterInput()); // another tenant's customer must not appear
 
         var all = await Admin.SendAsync($$"""{ allCustomers { {{CustomerFields}} } }""");
@@ -225,7 +224,7 @@ public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<Cu
     public async Task Customers_are_isolated_by_tenant()
     {
         var id = (await RegisterAsync()).GetProperty("id").GetGuid();
-        var otherTenant = factory.GraphQL(factory.Identity.SignIn(Guid.NewGuid(), FakeIdentityService.AllCustomerPermissions));
+        var otherTenant = factory.GraphQL(TestTokens.For(Guid.NewGuid(), TestTokens.AllCustomerPermissions));
 
         var result = await otherTenant.SendAsync(GetQuery, new { id });
 
@@ -244,7 +243,7 @@ public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<Cu
     [Fact]
     public async Task Callers_without_the_permission_are_rejected()
     {
-        var readOnly = factory.GraphQL(factory.Identity.SignIn(_tenant, "customer:read"));
+        var readOnly = factory.GraphQL(TestTokens.For(_tenant, "customer:read"));
 
         var result = await readOnly.SendAsync(RegisterMutation, RegisterInput());
 
@@ -252,58 +251,32 @@ public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<Cu
     }
 
     [Fact]
-    public async Task Every_request_is_checked_by_the_identity_service()
+    public async Task Tokens_are_verified_with_the_keys_published_by_the_identity_service()
     {
-        var admin = Admin;
-        var before = factory.Identity.IntrospectionCount;
+        var result = await Admin.SendAsync("{ customers { totalCount } }");
 
-        (await admin.SendAsync("{ customers { totalCount } }")).HasErrors.Should().BeFalse();
-        (await admin.SendAsync("{ customers { totalCount } }")).HasErrors.Should().BeFalse();
-
-        factory.Identity.IntrospectionCount.Should().BeGreaterThanOrEqualTo(before + 2, "the same token is sent to Identity on each request");
+        result.HasErrors.Should().BeFalse(result.ToString());
+        factory.Identity.RequestCount.Should().BeGreaterThan(0, "keys come from Identity's discovery document");
     }
 
-    [Fact]
-    public async Task Tokens_the_identity_service_does_not_know_are_rejected()
+    public static TheoryData<string, Func<Guid, string>> RejectedTokens => new()
     {
-        var result = await factory.GraphQL("token-that-identity-never-issued").SendAsync("{ customers { totalCount } }");
+        { "signed with a key Identity did not publish", t => TestTokens.SignedWithUnknownKey(t, TestTokens.AllCustomerPermissions) },
+        { "signed with a shared HMAC secret", t => TestTokens.SignedWithSharedSecret(t, TestTokens.AllCustomerPermissions) },
+        { "tampered with", t => TestTokens.For(t, TestTokens.AllCustomerPermissions)[..^4] + "AAAA" },
+        { "from another issuer", t => TestTokens.WithIssuerAndAudience(t, "https://evil.example.com", TestTokens.Audience) },
+        { "for another audience", t => TestTokens.WithIssuerAndAudience(t, TestTokens.Issuer, "another-api") },
+        { "expired", TestTokens.Expired },
+        { "not a JWT", _ => "not-a-jwt" },
+    };
 
-        result.ErrorCode.Should().Be("AUTH_NOT_AUTHENTICATED");
-    }
-
-    [Fact]
-    public async Task Signing_out_at_the_identity_service_takes_effect_on_the_next_request()
+    [Theory]
+    [MemberData(nameof(RejectedTokens))]
+    public async Task Invalid_tokens_are_rejected(string because, Func<Guid, string> token)
     {
-        var token = factory.Identity.SignIn(_tenant, FakeIdentityService.AllCustomerPermissions);
-        (await factory.GraphQL(token).SendAsync("{ customers { totalCount } }")).HasErrors.Should().BeFalse();
+        var result = await factory.GraphQL(token(_tenant)).SendAsync("{ customers { totalCount } }");
 
-        factory.Identity.SignOut(token);
-
-        (await factory.GraphQL(token).SendAsync("{ customers { totalCount } }")).ErrorCode.Should().Be("AUTH_NOT_AUTHENTICATED");
-    }
-
-    [Fact]
-    public async Task Requests_are_rejected_while_the_identity_service_is_unreachable()
-    {
-        var admin = Admin;
-        factory.Identity.Unreachable = true;
-        try
-        {
-            (await admin.SendAsync("{ customers { totalCount } }")).ErrorCode.Should().Be("AUTH_NOT_AUTHENTICATED");
-        }
-        finally
-        {
-            factory.Identity.Unreachable = false;
-        }
-    }
-
-    [Fact]
-    public async Task Requests_are_rejected_when_this_service_is_not_a_registered_identity_client()
-    {
-        using var misconfigured = factory.WithWebHostBuilder(b => b.UseSetting("IdentityService:ClientSecret", "wrong-secret"));
-        var client = new GraphQLClient(misconfigured.CreateClient(), factory.Identity.SignIn(_tenant, FakeIdentityService.AllCustomerPermissions));
-
-        (await client.SendAsync("{ customers { totalCount } }")).ErrorCode.Should().Be("AUTH_NOT_AUTHENTICATED");
+        result.ErrorCode.Should().Be("AUTH_NOT_AUTHENTICATED", because);
     }
 
     [Fact]

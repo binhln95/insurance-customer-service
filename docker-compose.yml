@@ -20,10 +20,9 @@ services:
       # "customer-db" is the database service below, reached over the compose network (not localhost).
       ConnectionStrings__CustomerDb: "Host=customer-db;Port=5432;Database=customer;Username=postgres;Password=postgres"
       Database__ApplyMigrationsOnStartup: "true"
-      # Every bearer token is checked by the Identity service ({Authority}/connect/introspect). Default: Identity on
-      # the host (dotnet run, or its own docker-compose) on its conventional port 5007. Override with IDENTITY_AUTHORITY.
-      # The client id/secret come from appsettings.Development.json (seeded by Identity in development).
-      IdentityService__Authority: "${IDENTITY_AUTHORITY:-http://host.docker.internal:5007}"
+      # Where discovery + signing keys (JWKS) are downloaded from: Identity on the host (dotnet run, or its own
+      # docker-compose) on its conventional port 5007. Override with IDENTITY_AUTHORITY.
+      Jwt__Authority: "${IDENTITY_AUTHORITY:-http://host.docker.internal:5007}"
     extra_hosts:
       - "host.docker.internal:host-gateway" # needed on Linux; harmless on macOS/Windows
     depends_on:

@@ -4,10 +4,9 @@ using CustomerService.Application;
 using CustomerService.Application.Common.Interfaces;
 using CustomerService.Infrastructure;
 using CustomerService.Infrastructure.Persistence;
-using Duende.AspNetCore.Authentication.OAuth2Introspection;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
-using Microsoft.Extensions.Caching.Hybrid;
-using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -20,49 +19,58 @@ builder.Services.AddHealthChecks()
     .AddDbContextCheck<CustomerDbContext>("database", tags: ["ready"]);
 
 // ---------------------------------------------------------------------------------------------------------
-// Authentication: insurance-identity-service decides, on every request, whether the caller is signed in.
+// Authentication: JWT bearer tokens issued by insurance-identity-service (the authority).
 //
-//   1. Users sign in at the Identity service (its `login` mutation) and send the access token here as
-//      `Authorization: Bearer <token>`.
-//   2. This service does not judge the token itself. It forwards it to Identity's introspection endpoint
-//      (POST {Authority}/connect/introspect, RFC 7662), authenticating as a registered client.
-//   3. Identity answers `active: true` with the user's current tenant, roles and permissions, or `active: false`
-//      for a forged, expired or logged-out token, or for a disabled user or a changed password.
-//      Only an active answer lets the request through.
-//   4. If Identity cannot be reached, the request is rejected as not authenticated.
+//   1. Users sign in at Identity (its `login` mutation) and send the access token as `Authorization: Bearer <token>`.
+//   2. On the first request, the JWT handler downloads {Authority}/.well-known/openid-configuration and the public
+//      signing keys (JWKS) it points to. Keys are cached and re-fetched when a token has an unknown key id.
+//   3. Every token is checked here, with no call to Identity: RS256 signature against those keys, issuer,
+//      audience and expiry.
 // ---------------------------------------------------------------------------------------------------------
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<ITenantContext, HttpTenantContext>();
 
-builder.Services.AddOptions<IdentityServiceOptions>()
-    .BindConfiguration(IdentityServiceOptions.SectionName)
+// Fails at startup if the "Jwt" section is incomplete.
+builder.Services.AddOptions<JwtOptions>()
+    .BindConfiguration(JwtOptions.SectionName)
     .ValidateDataAnnotations()
-    .Validate(identity => identity.HasAllowedScheme, "IdentityService:Authority must use https (set IdentityService:RequireHttps=false only in development).")
     .ValidateOnStart();
 
 builder.Services
-    .AddAuthentication(OAuth2IntrospectionDefaults.AuthenticationScheme)
-    .AddOAuth2Introspection();
-
-// Configured from IOptions<IdentityServiceOptions> when first used, so configuration overrides (tests, env vars) apply.
-builder.Services
-    .AddOptions<OAuth2IntrospectionOptions>(OAuth2IntrospectionDefaults.AuthenticationScheme)
-    .Configure<IOptions<IdentityServiceOptions>>((introspection, identityOptions) =>
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(o =>
     {
-        var identity = identityOptions.Value;
+        // Read when the handler is first used, so environment variables and test settings apply.
+        var jwt = builder.Configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>()!;
 
-        introspection.IntrospectionEndpoint = identity.IntrospectionEndpoint; // where every bearer token is sent
-        introspection.ClientId = identity.ClientId;
-        introspection.ClientSecret = identity.ClientSecret;
-        introspection.NameClaimType = IdentityClaims.Subject;
-        introspection.RoleClaimType = IdentityClaims.Role;
-
-        // Identity's answer for a token is reused for CacheSeconds; 0 asks Identity every time.
-        introspection.CacheDuration = TimeSpan.FromSeconds(identity.CacheSeconds);
-        if (identity.CacheSeconds == 0)
+        // Internal URL used to download discovery + JWKS (cached, keys refreshed automatically).
+        o.Authority = jwt.Authority;
+        o.RequireHttpsMetadata = jwt.RequireHttpsMetadata; // false only for plain-HTTP calls inside the network / local dev
+        o.Audience = jwt.Audience;
+        o.MapInboundClaims = false; // keep "sub", "tenant_id", "permission" as issued
+        o.TokenValidationParameters = new TokenValidationParameters
         {
-            introspection.SetCacheEntryFlags = HybridCacheEntryFlags.DisableLocalCache | HybridCacheEntryFlags.DisableDistributedCache;
-        }
+            ValidateIssuer = true,
+            ValidIssuer = jwt.Issuer, // the "iss" written in the token (may differ from the internal Authority URL)
+            ValidateAudience = true,
+            ValidateIssuerSigningKey = true,
+            ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+            ValidateLifetime = true,
+            ClockSkew = TimeSpan.FromSeconds(30),
+            NameClaimType = IdentityClaims.Subject,
+            RoleClaimType = IdentityClaims.Role,
+        };
+        // Why a token was rejected. Only the exception message is logged: never the token or the full exception.
+        o.Events = new JwtBearerEvents
+        {
+            OnAuthenticationFailed = ctx =>
+            {
+                ctx.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+                    .CreateLogger("CustomerService.Api.Auth.Jwt")
+                    .LogWarning("JWT rejected: {Reason}", ctx.Exception.Message);
+                return Task.CompletedTask;
+            },
+        };
     });
 
 // One policy per permission; GraphQL operations require them with [Authorize(Policy = ...)].

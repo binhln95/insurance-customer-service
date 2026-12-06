@@ -1,4 +1,4 @@
-using Duende.AspNetCore.Authentication.OAuth2Introspection;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -8,8 +8,8 @@ using Testcontainers.PostgreSql;
 namespace CustomerService.IntegrationTests.Api;
 
 /// <summary>
-/// The real API (GraphQL, MediatR, EF Core, token introspection) against a throwaway Postgres container.
-/// The Identity service is replaced by <see cref="FakeIdentityService"/>, which answers the introspection calls.
+/// The real API (GraphQL, MediatR, EF Core, JWT bearer validation) against a throwaway Postgres container.
+/// The Identity service is replaced by <see cref="FakeIdentityService"/>, which serves discovery and JWKS.
 /// </summary>
 public sealed class CustomerApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 {
@@ -28,13 +28,12 @@ public sealed class CustomerApiFactory : WebApplicationFactory<Program>, IAsyncL
         builder.UseEnvironment("Development");
         builder.UseSetting("ConnectionStrings:CustomerDb", _postgres.GetConnectionString());
         builder.UseSetting("Database:ApplyMigrationsOnStartup", "true");
-        builder.UseSetting("IdentityService:Authority", FakeIdentityService.Authority);
-        builder.UseSetting("IdentityService:ClientId", FakeIdentityService.ClientId);
-        builder.UseSetting("IdentityService:ClientSecret", FakeIdentityService.ClientSecret);
+        builder.UseSetting("Jwt:Authority", FakeIdentityService.Authority);
 
-        // The introspection handler calls Identity through this named HttpClient.
+        // The JWT handler downloads discovery + JWKS through this backchannel.
         builder.ConfigureTestServices(services =>
-            services.AddHttpClient(OAuth2IntrospectionDefaults.BackChannelHttpClientName)
-                .ConfigurePrimaryHttpMessageHandler(() => Identity));
+            services.Configure<JwtBearerOptions>(
+                JwtBearerDefaults.AuthenticationScheme,
+                options => options.BackchannelHttpHandler = Identity));
     }
 }

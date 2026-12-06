@@ -6,7 +6,7 @@ Other services refer to a customer only by its `id`. They never read this servic
 
 ## Getting started
 
-Requirements: the .NET SDK pinned in `global.json` (10.0.4xx, which builds the `net8.0` projects) and Docker. To call the API you also need `insurance-identity-service` running on `http://localhost:5007`: users sign in there, and it checks every token this API receives.
+Requirements: the .NET SDK pinned in `global.json` (10.0.4xx, which builds the `net8.0` projects) and Docker. To call the API you also need `insurance-identity-service` running on `http://localhost:5007`: users sign in there, and this API trusts the tokens it signs.
 
 ```bash
 docker compose up --build                  # API on http://localhost:5001/graphql, Postgres on localhost:15432
@@ -272,28 +272,27 @@ Every mutation returns the customer as it is after the change. Addresses are lis
 
 ### Authentication
 
-**`insurance-identity-service` decides who is signed in, on every request.** This service never signs anyone in and does not check tokens itself: it sends each bearer token to Identity's token introspection endpoint (OAuth 2.0, RFC 7662) and accepts the request only if Identity answers that the token is active. All of it is set up in [Program.cs](src/CustomerService.Api/Program.cs).
+JWT bearer tokens issued by **`insurance-identity-service`**, checked locally with Identity's public signing keys. This service never signs anyone in, shares no secret with Identity, and does not call Identity per request. All of it is in [Program.cs](src/CustomerService.Api/Program.cs) (`AddJwtBearer`).
 
 ```
-client ──login────► Identity (/graphql)                          → access token
-client ──Bearer───► Customer ──POST token──► Identity /connect/introspect   (as client "customer-service")
-                             ◄── { active: true, sub, tenant_id, role[], permission[] }  or  { active: false }
-                    Customer: active → claims → permission policies;  inactive → AUTH_NOT_AUTHENTICATED
+client ──login──► Identity (/graphql)                     → access token (JWT, RS256, kid)
+client ──Bearer──► Customer ──(first request, cached)──► {Jwt:Authority}/.well-known/openid-configuration
+                                                     └──► jwks_uri  (public keys)
+                   Customer checks signature, issuer, audience, expiry → claims → permission policies
 ```
 
-- **Identity checks everything, at the time of the request:** signature and expiry, and also that the session was not logged out, the password was not changed, the user is not disabled and the tenant is active. A logout takes effect on the very next request, even though the token has not expired.
-- **Claims come from Identity's answer**, not from the token: `tenant_id` (whose customers are visible) and `permission` (the user's *current* permissions). A permission removed in Identity stops working immediately. The `customer:*` permissions and the roles that hold them are defined in Identity's RBAC catalog.
-- **This service is a registered client of Identity.** Identity answers introspection only for known clients. In development it seeds `customer-service` with the secret in `appsettings.Development.json`.
+- **Keys come from Identity.** On first use, and when a token carries an unknown key id, the handler downloads discovery and the JWKS from `Jwt:Authority`. Identity can rotate its key without any change here.
+- **What is checked:** RS256 signature, `iss` = `Jwt:Issuer`, `aud` = `Jwt:Audience`, expiry (30 s clock skew). Anything else returns `AUTH_NOT_AUTHENTICATED`.
+- **`Authority` vs `Issuer`:** `Authority` is the URL this service uses to *reach* Identity (localhost, a Docker or internal host name). `Issuer` is the `iss` written *in* the token. They may differ.
+- **Claims used:** `tenant_id` (whose customers are visible) and `permission` (one claim per permission), checked by one policy per `customer:*` permission. Missing permission returns `AUTH_NOT_AUTHORIZED`.
+- **Trade-off:** a token stays valid until it expires (Identity issues 15-minute tokens), even after logout or a permission change.
 
 | Setting | Where | Value |
 |---|---|---|
-| `IdentityService:Authority` | `appsettings.Development.json` | `http://localhost:5007` (Identity on the host) |
+| `Jwt:Authority` | `appsettings.Development.json` | URL of Identity as seen from this service |
 | | `docker-compose.yml` | `http://host.docker.internal:5007`, override with `IDENTITY_AUTHORITY` |
-| `IdentityService:ClientId`, `IdentityService:ClientSecret` | `appsettings.Development.json` | `customer-service` / `customer-service-dev-secret`. Outside development, take the secret from a secret store. |
-| `IdentityService:RequireHttps` | `appsettings.Development.json` | `false` in development only, because Identity runs on plain HTTP locally. Startup fails on an `http://` authority otherwise. |
-| `IdentityService:CacheSeconds` | not set | `0`: ask Identity on every request. A few seconds reduces the load on Identity, at the cost of a logout taking up to that long to apply. |
-
-If Identity is not reachable, every request is rejected with `AUTH_NOT_AUTHENTICATED` until it is back.
+| `Jwt:Issuer`, `Jwt:Audience` | `appsettings.json` | `insurance-identity-service`, `insurance-platform` |
+| `Jwt:RequireHttpsMetadata` | `appsettings.Development.json` | `false` only for plain-HTTP Identity (local dev, internal network). Default `true`. |
 
 ## Tests
 
@@ -304,7 +303,7 @@ dotnet test                                # Docker must be running (integration
 - **Unit tests** cover domain invariants and value objects, specifications evaluated in memory, a handler with NSubstitute, validators, and the architecture rules.
 - **Integration tests** start their own throwaway Postgres container and apply the real migrations. They do not use the compose database.
   - `GenericRepositoryTests` covers the generic repository: round trip with owned children, tenant isolation, version bumps on child-only changes, concurrency, the email unique index, and specification paging and sorting in SQL.
-  - `CustomerGraphQLTests` drives the real API: every use case, the error codes, tenant isolation, permissions, federation (`_service` and `_entities`), and authentication. A fake Identity service (`FakeIdentityService`) signs users in and answers the introspection calls through the handler's real HTTP channel. The tests check that every request is sent to Identity, and that requests are rejected for unknown tokens, after a sign-out, while Identity is down, and when this service's client secret is wrong.
+  - `CustomerGraphQLTests` drives the real API with RS256 tokens: every use case, the error codes, tenant isolation, permissions, federation (`_service` and `_entities`), and authentication. A fake Identity (`FakeIdentityService`) serves discovery and JWKS through the JWT handler's HTTP channel, so the real key download runs. Tokens signed with an unknown key or a shared secret, tampered, expired, or from another issuer or audience are rejected.
 
 CI (`.github/workflows/ci.yml`) builds and runs both test projects on every push and pull request to `main`.
 
