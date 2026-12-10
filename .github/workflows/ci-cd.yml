@@ -9,8 +9,9 @@ name: CI/CD
 # deploy/service.yaml + deploy/environments/dev.yaml into an ECS task definition, builds and pushes the image,
 # and updates the ECS service "customer" in cluster "insurance-dev".
 #
-# Setup (once): repository variable AWS_ACCOUNT_ID (Settings → Secrets and variables → Actions → Variables).
-# The AWS deploy role insurance-dev-deploy-customer trusts this repository's main branch only.
+# The AWS account defaults to dev (925126087404); repository variable AWS_ACCOUNT_ID overrides it.
+# The AWS deploy role insurance-dev-deploy-customer (stack Insurance-dev-Customer) trusts this repository's
+# main branch only, in both OIDC subject formats GitHub sends (legacy and immutable ids).
 on:
   push:
     branches: [main]
@@ -125,31 +126,16 @@ jobs:
           retention-days: 14
 
   # ------------------------------------------------------------------------------------------------- CD
-  # Fails fast with a readable message instead of AWS's "Request ARN is invalid".
-  deploy-config:
-    name: Check deploy settings
-    needs: test
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    steps:
-      - name: AWS_ACCOUNT_ID is set
-        env:
-          AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-        run: |
-          if [[ ! "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
-            echo "::error::Repository variable AWS_ACCOUNT_ID is missing or not a 12-digit account id (Settings → Secrets and variables → Actions → Variables)."
-            exit 1
-          fi
-
   deploy-dev:
     name: Deploy to dev
-    needs: deploy-config
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
       id-token: write # GitHub OIDC -> AWS role insurance-dev-deploy-customer
     uses: binhln95/insurance-platform-infrastructure/.github/workflows/deploy-service.yml@main
     with:
       environment: dev
-      aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
+      # Repository variable AWS_ACCOUNT_ID overrides the dev account (also in the infrastructure's dev config).
+      aws-account-id: ${{ vars.AWS_ACCOUNT_ID || '925126087404' }}
       ref: ${{ github.sha }}

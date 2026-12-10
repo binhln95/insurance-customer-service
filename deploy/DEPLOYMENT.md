@@ -38,7 +38,8 @@ to the previous version.
 
 - The infrastructure is deployed, including the stack `Insurance-dev-Customer`. That stack created this
   service's ECS service, roles, log group, and the deploy role `insurance-dev-deploy-customer`.
-- Repository variable `AWS_ACCOUNT_ID` (Settings → Secrets and variables → Actions → Variables).
+- Optional: repository variable `AWS_ACCOUNT_ID` to deploy to another account. Without it, the dev account `925126087404` is used.
+- The deploy role must trust both OIDC subject formats GitHub sends (`repo:binhln95/...` and `repo:binhln95@<ownerId>/...@<repoId>`). If a deploy fails with *Not authorized to perform sts:AssumeRoleWithWebIdentity*, redeploy the `Insurance-dev-Customer` stack from the infrastructure repository.
 
 ## 3. Set up
 
@@ -49,7 +50,7 @@ Add the files from the [appendix](#appendix-source-files) to this repository and
 **Automatically:** every push to `main` runs **CI/CD**:
 
 ```
-build ──► test ──► Check deploy settings ──► Deploy to dev
+build ──► test ──► Deploy to dev
 ```
 
 Pull requests and other branches stop after `test`. On `main`, the deploy jobs run only if the tests pass, and they deploy exactly the commit that was tested. A newer push to `main` waits for the running pipeline instead of cancelling it, so a deployment is never cut off half-way.
@@ -174,13 +175,14 @@ The pipeline file lives in the repository: [`.github/workflows/ci-cd.yml`](../.g
 ```yaml
   deploy-dev:
     name: Deploy to dev
-    needs: deploy-config      # checks that AWS_ACCOUNT_ID is set; runs after test, on main only
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
       id-token: write         # GitHub OIDC -> AWS role insurance-dev-deploy-customer
     uses: binhln95/insurance-platform-infrastructure/.github/workflows/deploy-service.yml@main
     with:
       environment: dev
-      aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
+      aws-account-id: ${{ vars.AWS_ACCOUNT_ID || '925126087404' }}
       ref: ${{ github.sha }}
 ```
