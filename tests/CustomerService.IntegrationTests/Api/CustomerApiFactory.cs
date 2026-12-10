@@ -29,6 +29,7 @@ public sealed class CustomerApiFactory : WebApplicationFactory<Program>, IAsyncL
         builder.UseSetting("ConnectionStrings:CustomerDb", _postgres.GetConnectionString());
         builder.UseSetting("Database:ApplyMigrationsOnStartup", "true");
         builder.UseSetting("Jwt:Authority", FakeIdentityService.Authority);
+        builder.UseSetting("Auth:Disabled", "false"); // tests exercise the real JWT check
 
         // The JWT handler downloads discovery + JWKS through this backchannel.
         builder.ConfigureTestServices(services =>

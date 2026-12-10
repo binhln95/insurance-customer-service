@@ -4,6 +4,7 @@ using CustomerService.Application;
 using CustomerService.Application.Common.Interfaces;
 using CustomerService.Infrastructure;
 using CustomerService.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.IdentityModel.Tokens;
@@ -36,8 +37,20 @@ builder.Services.AddOptions<JwtOptions>()
     .ValidateDataAnnotations()
     .ValidateOnStart();
 
-builder.Services
-    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+// TEMPORARY: Auth:Disabled = true skips the token check (development only). Every request becomes a dev user with
+// every customer permission; see DevelopmentAuthenticationHandler. Remove this switch once Identity tokens work locally.
+var authDisabled = builder.Configuration.GetValue<bool>("Auth:Disabled");
+if (authDisabled && !builder.Environment.IsDevelopment())
+{
+    throw new InvalidOperationException("Auth:Disabled is allowed only in the Development environment.");
+}
+
+var authentication = builder.Services.AddAuthentication(
+    authDisabled ? DevelopmentAuthenticationHandler.SchemeName : JwtBearerDefaults.AuthenticationScheme);
+
+authentication.AddScheme<AuthenticationSchemeOptions, DevelopmentAuthenticationHandler>(DevelopmentAuthenticationHandler.SchemeName, null);
+
+authentication
     .AddJwtBearer(o =>
     {
         // Read when the handler is first used, so environment variables and test settings apply.
@@ -86,6 +99,11 @@ builder.Services.AddAuthorization(options =>
 });
 
 var app = builder.Build();
+
+if (authDisabled)
+{
+    app.Logger.LogWarning("Auth:Disabled is on: tokens are NOT checked; every request has all customer permissions.");
+}
 
 // Off by default; turned on for local runs (launch.json, docker-compose). Production runs migrations as a deploy step.
 if (app.Configuration.GetValue<bool>("Database:ApplyMigrationsOnStartup"))
