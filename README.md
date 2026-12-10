@@ -305,7 +305,7 @@ dotnet test                                # Docker must be running (integration
   - `GenericRepositoryTests` covers the generic repository: round trip with owned children, tenant isolation, version bumps on child-only changes, concurrency, the email unique index, and specification paging and sorting in SQL.
   - `CustomerGraphQLTests` drives the real API with RS256 tokens: every use case, the error codes, tenant isolation, permissions, federation (`_service` and `_entities`), and authentication. A fake Identity (`FakeIdentityService`) serves discovery and JWKS through the JWT handler's HTTP channel, so the real key download runs. Tokens signed with an unknown key or a shared secret, tampered, expired, or from another issuer or audience are rejected.
 
-CI (`.github/workflows/ci.yml`) builds and runs both test projects on every push and pull request to `main`.
+CI/CD (`.github/workflows/ci-cd.yml`) builds and runs both test projects on every push and pull request to `main`. On `main` it then deploys to the dev environment on AWS: see [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md).
 
 ## Before production
 

@@ -18,7 +18,7 @@ Internet ─► gateway (public :80) ─► http://customer:8080/graphql ─► 
 |---|---|
 | `deploy/service.yaml` | Settings that are the same in every environment: name, port, memory, entry point |
 | `deploy/environments/dev.yaml` | Settings for `dev`, deep-merged over `service.yaml`: region, cluster, environment variables, secrets |
-| `.github/workflows/deploy.yml` | Calls the platform's reusable workflow `deploy-service.yml` |
+| `.github/workflows/ci-cd.yml` | The whole pipeline: build, test, then (on `main`) the platform's reusable workflow `deploy-service.yml` |
 
 On a deploy, the platform's `scripts/deploy-service.sh`:
 
@@ -38,7 +38,6 @@ to the previous version.
 
 - The infrastructure is deployed, including the stack `Insurance-dev-Customer`. That stack created this
   service's ECS service, roles, log group, and the deploy role `insurance-dev-deploy-customer`.
-- The CI workflow (`.github/workflows/ci.yml`, named `CI`) exists. Deploys run after it passes.
 - Repository variable `AWS_ACCOUNT_ID` (Settings → Secrets and variables → Actions → Variables).
 
 ## 3. Set up
@@ -47,9 +46,15 @@ Add the files from the [appendix](#appendix-source-files) to this repository and
 
 ## 4. Deploy
 
-**Automatically:** every push to `main` runs **CI**. When CI succeeds, **Deploy** deploys exactly the commit CI tested.
+**Automatically:** every push to `main` runs **CI/CD**:
 
-**By hand from GitHub:** Actions → **Deploy** → Run workflow (on `main`).
+```
+build ──► test ──► Check deploy settings ──► Deploy to dev
+```
+
+Pull requests and other branches stop after `test`. On `main`, the deploy jobs run only if the tests pass, and they deploy exactly the commit that was tested. A newer push to `main` waits for the running pipeline instead of cancelling it, so a deployment is never cut off half-way.
+
+**By hand from GitHub:** Actions → **CI/CD** → Run workflow (on `main`). It tests, then deploys.
 
 **From a workstation** (needs Docker running, `jq`, and `yq` v4). Check out
 `insurance-platform-infrastructure` next to this repository, then run:
@@ -109,7 +114,7 @@ infrastructure, not to this repository.
 #
 # insurance-platform-infrastructure/scripts/deploy-service.sh turns this file, with
 # environments/<env>.yaml merged over it, into an ECS task definition and deploys it to the ECS service
-# that the infrastructure created (stack Insurance-<env>-Customer). Run by .github/workflows/deploy.yml.
+# that the infrastructure created (stack Insurance-<env>-Customer). Run by the deploy-dev job of .github/workflows/ci-cd.yml.
 #
 # Change memory, environment or secrets here and push to main: the next deploy applies them.
 service:
@@ -162,35 +167,20 @@ container:
     DB_PASSWORD: "{{ssm:/insurance/dev/platform/database/secret-arn}}:password::"
 ```
 
-### `.github/workflows/deploy.yml`
+### `.github/workflows/ci-cd.yml`
+
+The pipeline file lives in the repository: [`.github/workflows/ci-cd.yml`](../.github/workflows/ci-cd.yml). Its `deploy-dev` job is the deploy step:
 
 ```yaml
-name: Deploy
-
-# Deploys this service on its own: builds the image, renders deploy/service.yaml +
-# deploy/environments/dev.yaml into an ECS task definition, and updates this service's ECS service.
-# The steps live in insurance-platform-infrastructure (reusable workflow + scripts/deploy-service.sh).
-#
-# Setup (once): repository variable AWS_ACCOUNT_ID. The infrastructure stack for this service must be
-# deployed first: it creates the ECS service and the deploy role this workflow assumes.
-# Deploys after CI (build + tests) passes on main, exactly the commit CI tested.
-on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  id-token: write # GitHub OIDC -> AWS
-
-jobs:
   deploy-dev:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    name: Deploy to dev
+    needs: deploy-config      # checks that AWS_ACCOUNT_ID is set; runs after test, on main only
+    permissions:
+      contents: read
+      id-token: write         # GitHub OIDC -> AWS role insurance-dev-deploy-customer
     uses: binhln95/insurance-platform-infrastructure/.github/workflows/deploy-service.yml@main
     with:
       environment: dev
       aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
-      ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      ref: ${{ github.sha }}
 ```
