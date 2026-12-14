@@ -25,6 +25,10 @@ internal static class TestTokens
         Sign(Claims(tenantId, permissions), new SigningCredentials(SigningKey, SecurityAlgorithms.RsaSha256));
 
     /// <summary>A well-formed token signed with a key Identity never published.</summary>
+    /// <summary>A valid token for a known user id (the <c>sub</c> claim).</summary>
+    public static string ForSubject(string subject, Guid tenantId, params string[] permissions) =>
+        Sign(Claims(tenantId, permissions, subject), new SigningCredentials(SigningKey, SecurityAlgorithms.RsaSha256));
+
     public static string SignedWithUnknownKey(Guid tenantId, params string[] permissions) =>
         Sign(Claims(tenantId, permissions), new SigningCredentials(CreateKey(), SecurityAlgorithms.RsaSha256));
 
@@ -44,11 +48,11 @@ internal static class TestTokens
     public static string Expired(Guid tenantId) =>
         Sign(Claims(tenantId, AllCustomerPermissions), new SigningCredentials(SigningKey, SecurityAlgorithms.RsaSha256), expires: DateTime.UtcNow.AddMinutes(-1));
 
-    private static List<Claim> Claims(Guid tenantId, string[] permissions)
+    private static List<Claim> Claims(Guid tenantId, string[] permissions, string? subject = null)
     {
         var claims = new List<Claim>
         {
-            new("sub", Guid.NewGuid().ToString()),
+            new("sub", subject ?? Guid.NewGuid().ToString()),
             new("tenant_id", tenantId.ToString()),
             new("role", "TENANT_ADMIN"),
         };

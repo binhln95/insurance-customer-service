@@ -30,6 +30,7 @@ builder.Services.AddHealthChecks()
 // ---------------------------------------------------------------------------------------------------------
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<ITenantContext, HttpTenantContext>();
+builder.Services.AddScoped<ICurrentUser, HttpCurrentUser>();
 
 // Fails at startup if the "Jwt" section is incomplete.
 builder.Services.AddOptions<JwtOptions>()

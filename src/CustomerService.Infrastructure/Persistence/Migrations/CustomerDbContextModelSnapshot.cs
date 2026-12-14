@@ -21,7 +21,6 @@ namespace CustomerService.Infrastructure.Persistence.Migrations
                 .HasAnnotation("ProductVersion", "8.0.11")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
-            NpgsqlModelBuilderExtensions.HasPostgresExtension(modelBuilder, "citext");
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
             modelBuilder.Entity("CustomerService.Domain.Customers.Customer", b =>
@@ -30,13 +29,13 @@ namespace CustomerService.Infrastructure.Persistence.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("id");
 
+                    b.Property<DateTime?>("ActivatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("activated_at");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("created_at");
-
-                    b.Property<DateOnly>("DateOfBirth")
-                        .HasColumnType("date")
-                        .HasColumnName("date_of_birth");
 
                     b.Property<DateTime?>("DeactivatedAt")
                         .HasColumnType("timestamp with time zone")
@@ -47,22 +46,17 @@ namespace CustomerService.Infrastructure.Persistence.Migrations
                         .HasColumnType("character varying(500)")
                         .HasColumnName("deactivation_reason");
 
-                    b.Property<string>("Email")
+                    b.Property<string>("DisplayName")
                         .IsRequired()
-                        .HasMaxLength(254)
-                        .HasColumnType("citext")
-                        .HasColumnName("email");
+                        .HasMaxLength(302)
+                        .HasColumnType("character varying(302)")
+                        .HasColumnName("display_name");
 
-                    b.Property<string>("Gender")
+                    b.Property<string>("Number")
                         .IsRequired()
                         .HasMaxLength(20)
                         .HasColumnType("character varying(20)")
-                        .HasColumnName("gender");
-
-                    b.Property<string>("PhoneNumber")
-                        .HasMaxLength(16)
-                        .HasColumnType("character varying(16)")
-                        .HasColumnName("phone_number");
+                        .HasColumnName("customer_number");
 
                     b.Property<string>("Status")
                         .IsRequired()
@@ -73,6 +67,12 @@ namespace CustomerService.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("TenantId")
                         .HasColumnType("uuid")
                         .HasColumnName("tenant_id");
+
+                    b.Property<string>("Type")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("customer_type");
 
                     b.Property<DateTime>("UpdatedAt")
                         .HasColumnType("timestamp with time zone")
@@ -86,16 +86,88 @@ namespace CustomerService.Infrastructure.Persistence.Migrations
                     b.HasKey("Id")
                         .HasName("pk_customers");
 
-                    b.HasIndex("TenantId", "Email")
+                    b.HasIndex("TenantId", "DisplayName")
+                        .HasDatabaseName("ix_customers_tenant_id_display_name");
+
+                    b.HasIndex("TenantId", "Number")
                         .IsUnique()
-                        .HasDatabaseName("ix_customers_tenant_id_email");
+                        .HasDatabaseName("ux_customers_tenant_id_customer_number");
 
                     b.ToTable("customers", "customer", t =>
                         {
-                            t.HasCheckConstraint("ck_customers_gender", "gender IN ('unspecified', 'male', 'female', 'other')");
+                            t.HasCheckConstraint("ck_customers_customer_type", "customer_type IN ('individual', 'corporate')");
 
-                            t.HasCheckConstraint("ck_customers_status", "status IN ('active', 'deactivated')");
+                            t.HasCheckConstraint("ck_customers_status", "status IN ('registered', 'active', 'inactive')");
                         });
+                });
+
+            modelBuilder.Entity("CustomerService.Infrastructure.Persistence.Audit.AuditRecord", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("action");
+
+                    b.Property<string>("ActorId")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("actor_id");
+
+                    b.Property<string[]>("ChangedFields")
+                        .IsRequired()
+                        .HasColumnType("text[]")
+                        .HasColumnName("changed_fields");
+
+                    b.Property<Guid>("CustomerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("customer_id");
+
+                    b.Property<string>("Details")
+                        .IsRequired()
+                        .HasColumnType("jsonb")
+                        .HasColumnName("details");
+
+                    b.Property<DateTime>("OccurredAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("occurred_at");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("reason");
+
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("tenant_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_audit_records");
+
+                    b.HasIndex("TenantId", "CustomerId", "OccurredAt")
+                        .HasDatabaseName("ix_audit_records_tenant_id_customer_id_occurred_at");
+
+                    b.ToTable("audit_records", "customer");
+                });
+
+            modelBuilder.Entity("CustomerService.Infrastructure.Persistence.Numbering.CustomerNumberSequence", b =>
+                {
+                    b.Property<Guid>("TenantId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("tenant_id");
+
+                    b.Property<long>("LastValue")
+                        .HasColumnType("bigint")
+                        .HasColumnName("last_value");
+
+                    b.HasKey("TenantId")
+                        .HasName("pk_customer_number_sequences");
+
+                    b.ToTable("customer_number_sequences", "customer");
                 });
 
             modelBuilder.Entity("CustomerService.Infrastructure.Persistence.Outbox.OutboxMessage", b =>
@@ -143,6 +215,63 @@ namespace CustomerService.Infrastructure.Persistence.Migrations
 
             modelBuilder.Entity("CustomerService.Domain.Customers.Customer", b =>
                 {
+                    b.OwnsOne("CustomerService.Domain.Customers.CorporateProfile", "Corporate", b1 =>
+                        {
+                            b1.Property<Guid>("CustomerId")
+                                .HasColumnType("uuid")
+                                .HasColumnName("customer_id");
+
+                            b1.Property<DateOnly?>("IncorporationDate")
+                                .HasColumnType("date")
+                                .HasColumnName("incorporation_date");
+
+                            b1.Property<string>("LegalName")
+                                .IsRequired()
+                                .HasMaxLength(200)
+                                .HasColumnType("character varying(200)")
+                                .HasColumnName("legal_name");
+
+                            b1.Property<string>("RegistrationCountry")
+                                .IsRequired()
+                                .HasMaxLength(2)
+                                .HasColumnType("character(2)")
+                                .HasColumnName("registration_country")
+                                .IsFixedLength();
+
+                            b1.Property<string>("RegistrationNumber")
+                                .IsRequired()
+                                .HasMaxLength(50)
+                                .HasColumnType("character varying(50)")
+                                .HasColumnName("registration_number");
+
+                            b1.Property<string>("TaxIdentificationNumber")
+                                .HasMaxLength(50)
+                                .HasColumnType("character varying(50)")
+                                .HasColumnName("tax_identification_number");
+
+                            b1.Property<Guid>("TenantId")
+                                .HasColumnType("uuid")
+                                .HasColumnName("tenant_id");
+
+                            b1.Property<string>("TradingName")
+                                .HasMaxLength(200)
+                                .HasColumnType("character varying(200)")
+                                .HasColumnName("trading_name");
+
+                            b1.HasKey("CustomerId")
+                                .HasName("pk_corporate_profiles");
+
+                            b1.HasIndex("TenantId", "RegistrationCountry", "RegistrationNumber")
+                                .IsUnique()
+                                .HasDatabaseName("ux_corporate_profiles_tenant_id_registration");
+
+                            b1.ToTable("corporate_profiles", "customer");
+
+                            b1.WithOwner()
+                                .HasForeignKey("CustomerId")
+                                .HasConstraintName("fk_corporate_profiles_customers_id");
+                        });
+
                     b.OwnsMany("CustomerService.Domain.Customers.CustomerAddress", "Addresses", b1 =>
                         {
                             b1.Property<Guid>("Id")
@@ -171,7 +300,7 @@ namespace CustomerService.Infrastructure.Persistence.Migrations
 
                             b1.ToTable("customer_addresses", "customer", t =>
                                 {
-                                    t.HasCheckConstraint("ck_customer_addresses_address_type", "address_type IN ('residential', 'mailing', 'billing', 'work')");
+                                    t.HasCheckConstraint("ck_customer_addresses_address_type", "address_type IN ('residential', 'mailing', 'registered', 'billing', 'work', 'other')");
                                 });
 
                             b1.WithOwner()
@@ -231,42 +360,187 @@ namespace CustomerService.Infrastructure.Persistence.Migrations
                                 .IsRequired();
                         });
 
-                    b.OwnsOne("CustomerService.Domain.Customers.PersonName", "Name", b1 =>
+                    b.OwnsMany("CustomerService.Domain.Customers.CustomerContact", "Contacts", b1 =>
                         {
-                            b1.Property<Guid>("CustomerId")
+                            b1.Property<Guid>("Id")
                                 .HasColumnType("uuid")
                                 .HasColumnName("id");
 
-                            b1.Property<string>("FirstName")
+                            b1.Property<Guid>("CustomerId")
+                                .HasColumnType("uuid")
+                                .HasColumnName("customer_id");
+
+                            b1.Property<bool>("IsPrimary")
+                                .HasColumnType("boolean")
+                                .HasColumnName("is_primary");
+
+                            b1.Property<string>("Type")
                                 .IsRequired()
-                                .HasMaxLength(100)
-                                .HasColumnType("character varying(100)")
-                                .HasColumnName("first_name");
+                                .HasMaxLength(20)
+                                .HasColumnType("character varying(20)")
+                                .HasColumnName("contact_type");
 
-                            b1.Property<string>("LastName")
+                            b1.Property<string>("Value")
                                 .IsRequired()
-                                .HasMaxLength(100)
-                                .HasColumnType("character varying(100)")
-                                .HasColumnName("last_name");
+                                .HasMaxLength(254)
+                                .HasColumnType("character varying(254)")
+                                .HasColumnName("value");
 
-                            b1.Property<string>("MiddleName")
-                                .HasMaxLength(100)
-                                .HasColumnType("character varying(100)")
-                                .HasColumnName("middle_name");
+                            b1.HasKey("Id")
+                                .HasName("pk_customer_contacts");
 
-                            b1.HasKey("CustomerId");
+                            b1.HasIndex("CustomerId")
+                                .HasDatabaseName("ix_customer_contacts_customer_id");
 
-                            b1.ToTable("customers", "customer");
+                            b1.HasIndex("Value", "Type")
+                                .HasDatabaseName("ix_customer_contacts_value_contact_type");
+
+                            b1.ToTable("customer_contacts", "customer", t =>
+                                {
+                                    t.HasCheckConstraint("ck_customer_contacts_contact_type", "contact_type IN ('email', 'phone')");
+                                });
 
                             b1.WithOwner()
                                 .HasForeignKey("CustomerId")
-                                .HasConstraintName("fk_customers_customers_id");
+                                .HasConstraintName("fk_customer_contacts_customers_customer_id");
+                        });
+
+                    b.OwnsMany("CustomerService.Domain.Customers.CustomerIdentification", "Identifications", b1 =>
+                        {
+                            b1.Property<Guid>("Id")
+                                .HasColumnType("uuid")
+                                .HasColumnName("id");
+
+                            b1.Property<Guid>("CustomerId")
+                                .HasColumnType("uuid")
+                                .HasColumnName("customer_id");
+
+                            b1.Property<DateOnly?>("ExpiryDate")
+                                .HasColumnType("date")
+                                .HasColumnName("expiry_date");
+
+                            b1.Property<string>("IssuingCountry")
+                                .IsRequired()
+                                .HasMaxLength(2)
+                                .HasColumnType("character(2)")
+                                .HasColumnName("issuing_country")
+                                .IsFixedLength();
+
+                            b1.Property<string>("Number")
+                                .IsRequired()
+                                .HasMaxLength(50)
+                                .HasColumnType("character varying(50)")
+                                .HasColumnName("number");
+
+                            b1.Property<Guid>("TenantId")
+                                .HasColumnType("uuid")
+                                .HasColumnName("tenant_id");
+
+                            b1.Property<string>("Type")
+                                .IsRequired()
+                                .HasMaxLength(30)
+                                .HasColumnType("character varying(30)")
+                                .HasColumnName("identification_type");
+
+                            b1.HasKey("Id")
+                                .HasName("pk_customer_identifications");
+
+                            b1.HasIndex("CustomerId")
+                                .HasDatabaseName("ix_customer_identifications_customer_id");
+
+                            b1.HasIndex("TenantId", "Type", "IssuingCountry", "Number")
+                                .IsUnique()
+                                .HasDatabaseName("ux_customer_identifications_tenant_id_document");
+
+                            b1.ToTable("customer_identifications", "customer", t =>
+                                {
+                                    t.HasCheckConstraint("ck_customer_identifications_identification_type", "identification_type IN ('national_id', 'passport', 'driving_licence', 'residence_permit', 'other')");
+                                });
+
+                            b1.WithOwner()
+                                .HasForeignKey("CustomerId")
+                                .HasConstraintName("fk_customer_identifications_customers_customer_id");
+                        });
+
+                    b.OwnsOne("CustomerService.Domain.Customers.IndividualProfile", "Individual", b1 =>
+                        {
+                            b1.Property<Guid>("CustomerId")
+                                .HasColumnType("uuid")
+                                .HasColumnName("customer_id");
+
+                            b1.Property<DateOnly>("DateOfBirth")
+                                .HasColumnType("date")
+                                .HasColumnName("date_of_birth");
+
+                            b1.Property<string>("Gender")
+                                .IsRequired()
+                                .HasMaxLength(20)
+                                .HasColumnType("character varying(20)")
+                                .HasColumnName("gender");
+
+                            b1.Property<string>("Nationality")
+                                .HasMaxLength(2)
+                                .HasColumnType("character(2)")
+                                .HasColumnName("nationality")
+                                .IsFixedLength();
+
+                            b1.HasKey("CustomerId")
+                                .HasName("pk_individual_profiles");
+
+                            b1.ToTable("individual_profiles", "customer", t =>
+                                {
+                                    t.HasCheckConstraint("ck_individual_profiles_gender", "gender IN ('unspecified', 'male', 'female', 'other')");
+                                });
+
+                            b1.WithOwner()
+                                .HasForeignKey("CustomerId")
+                                .HasConstraintName("fk_individual_profiles_customers_id");
+
+                            b1.OwnsOne("CustomerService.Domain.Customers.PersonName", "Name", b2 =>
+                                {
+                                    b2.Property<Guid>("IndividualProfileCustomerId")
+                                        .HasColumnType("uuid")
+                                        .HasColumnName("customer_id");
+
+                                    b2.Property<string>("FirstName")
+                                        .IsRequired()
+                                        .HasMaxLength(100)
+                                        .HasColumnType("character varying(100)")
+                                        .HasColumnName("first_name");
+
+                                    b2.Property<string>("LastName")
+                                        .IsRequired()
+                                        .HasMaxLength(100)
+                                        .HasColumnType("character varying(100)")
+                                        .HasColumnName("last_name");
+
+                                    b2.Property<string>("MiddleName")
+                                        .HasMaxLength(100)
+                                        .HasColumnType("character varying(100)")
+                                        .HasColumnName("middle_name");
+
+                                    b2.HasKey("IndividualProfileCustomerId");
+
+                                    b2.ToTable("individual_profiles", "customer");
+
+                                    b2.WithOwner()
+                                        .HasForeignKey("IndividualProfileCustomerId")
+                                        .HasConstraintName("fk_individual_profiles_individual_profiles_customer_id");
+                                });
+
+                            b1.Navigation("Name")
+                                .IsRequired();
                         });
 
                     b.Navigation("Addresses");
 
-                    b.Navigation("Name")
-                        .IsRequired();
+                    b.Navigation("Contacts");
+
+                    b.Navigation("Corporate");
+
+                    b.Navigation("Identifications");
+
+                    b.Navigation("Individual");
                 });
 #pragma warning restore 612, 618
         }

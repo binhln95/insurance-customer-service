@@ -1,4 +1,6 @@
 using CustomerService.Application.Common.Behaviors;
+using CustomerService.Application.Features.Customers.Duplicates;
+using CustomerService.Application.Features.Customers.Registration;
 using FluentValidation;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -20,6 +22,9 @@ public static class DependencyInjection
         });
 
         services.AddValidatorsFromAssembly(assembly, includeInternalTypes: true);
+
+        services.AddScoped<CustomerDuplicateDetector>();
+        services.AddScoped<CustomerRegistrar>();
 
         return services;
     }

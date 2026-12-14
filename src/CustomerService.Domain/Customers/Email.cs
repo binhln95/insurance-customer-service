@@ -21,7 +21,7 @@ public sealed record Email
             || parsed.Address != normalized
             || !parsed.Host.Contains('.'))
         {
-            throw new DomainException("customer.email_invalid", $"'{value}' is not a valid email address.");
+            throw new DomainException("customer.email_invalid", "Not a valid email address.");
         }
 
         return new Email(normalized);

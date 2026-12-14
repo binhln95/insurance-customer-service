@@ -70,7 +70,12 @@ public class LayerDependencyTests
         // State changes go through methods that enforce invariants, never through property setters.
         var entities = DomainAssembly.GetTypes().Where(IsEntity).ToList();
 
-        entities.Should().Contain([typeof(CustomerService.Domain.Customers.Customer), typeof(CustomerService.Domain.Customers.CustomerAddress)]);
+        entities.Should().Contain([
+            typeof(CustomerService.Domain.Customers.Customer),
+            typeof(CustomerService.Domain.Customers.CustomerAddress),
+            typeof(CustomerService.Domain.Customers.CustomerContact),
+            typeof(CustomerService.Domain.Customers.CustomerIdentification),
+        ]);
         entities
             .SelectMany(t => t.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
             .Where(p => p.SetMethod?.IsPublic == true)

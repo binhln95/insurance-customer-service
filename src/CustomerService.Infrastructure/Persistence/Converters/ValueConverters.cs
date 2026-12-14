@@ -8,10 +8,12 @@ internal sealed class CustomerIdConverter() : ValueConverter<CustomerId, Guid>(i
 
 internal sealed class AddressIdConverter() : ValueConverter<AddressId, Guid>(id => id.Value, value => new AddressId(value));
 
-// Value objects <-> text
-internal sealed class EmailConverter() : ValueConverter<Email, string>(email => email.Value, value => Email.Create(value));
+internal sealed class ContactIdConverter() : ValueConverter<ContactId, Guid>(id => id.Value, value => new ContactId(value));
 
-internal sealed class PhoneNumberConverter() : ValueConverter<PhoneNumber, string>(phone => phone.Value, value => PhoneNumber.Create(value));
+internal sealed class IdentificationIdConverter() : ValueConverter<IdentificationId, Guid>(id => id.Value, value => new IdentificationId(value));
+
+// Value objects <-> text
+internal sealed class CustomerNumberConverter() : ValueConverter<CustomerNumber, string>(number => number.Value, value => CustomerNumber.Create(value));
 
 /// <summary>
 /// Stores enums as snake_case text (e.g. <c>NotSpecified</c> -> <c>not_specified</c>) guarded by a CHECK constraint,

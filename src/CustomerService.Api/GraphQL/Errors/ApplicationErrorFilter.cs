@@ -1,5 +1,6 @@
 using HotChocolate.Execution;
 using CustomerService.Application.Common.Exceptions;
+using CustomerService.Application.Features.Customers.Duplicates;
 using CustomerService.Domain.Common;
 
 namespace CustomerService.Api.GraphQL.Errors;
@@ -21,6 +22,13 @@ public sealed class ApplicationErrorFilter : IErrorFilter
             .SetCode("NOT_FOUND")
             .SetExtension("resource", ex.Resource)
             .SetExtension("key", ex.Key)
+            .SetException(null)
+            .Build(),
+
+        DuplicateCustomerException ex => ErrorBuilder.FromError(error)
+            .SetMessage(ex.Message)
+            .SetCode(ex.IsDefinite ? "DUPLICATE_CUSTOMER" : "POTENTIAL_DUPLICATE")
+            .SetExtension("matches", ToSerializable(ex.Matches))
             .SetException(null)
             .Build(),
 
@@ -52,6 +60,24 @@ public sealed class ApplicationErrorFilter : IErrorFilter
 
         _ => error,
     };
+
+    // Ids and reasons only: the caller learns which customers match and why, not their personal data.
+    private static List<object?> ToSerializable(IReadOnlyList<DuplicateMatch> matches) =>
+        matches
+            .Select(m => (object?)new Dictionary<string, object?>
+            {
+                ["customerId"] = m.CustomerId.ToString(),
+                ["customerNumber"] = m.CustomerNumber,
+                ["type"] = GraphQLEnumName(m.Type.ToString()),
+                ["status"] = GraphQLEnumName(m.Status.ToString()),
+                ["isDefinite"] = m.IsDefinite,
+                ["reasons"] = m.Reasons.Select(r => (object?)GraphQLEnumName(r.ToString())).ToList(),
+            })
+            .ToList();
+
+    /// <summary><c>SameNameAndDateOfBirth</c> → <c>SAME_NAME_AND_DATE_OF_BIRTH</c>, as the schema's enums are named.</summary>
+    private static string GraphQLEnumName(string name) =>
+        string.Concat(name.Select((c, i) => i > 0 && char.IsUpper(c) ? "_" + c : char.ToUpperInvariant(c).ToString()));
 
     // The GraphQL result serializer only understands primitives, lists and string-keyed dictionaries.
     private static List<object?> ToSerializable(IReadOnlyDictionary<string, string[]> errors) =>

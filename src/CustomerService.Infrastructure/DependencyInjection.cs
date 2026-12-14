@@ -1,5 +1,7 @@
 using CustomerService.Application.Common.Interfaces;
 using CustomerService.Infrastructure.Persistence;
+using CustomerService.Infrastructure.Persistence.Audit;
+using CustomerService.Infrastructure.Persistence.Numbering;
 using CustomerService.Infrastructure.Persistence.Repositories;
 using CustomerService.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
@@ -13,7 +15,8 @@ public static class DependencyInjection
     public const string ConnectionStringName = "CustomerDb";
 
     /// <remarks>
-    /// The host must also register an <see cref="ITenantContext"/> (the API reads it from the access token).
+    /// The host must also register an <see cref="ITenantContext"/> and an <see cref="ICurrentUser"/>
+    /// (the API reads both from the access token).
     /// </remarks>
     public static IServiceCollection AddInfrastructure(this IServiceCollection services)
     {
@@ -30,6 +33,8 @@ public static class DependencyInjection
         });
 
         services.AddScoped<IUnitOfWork>(sp => sp.GetRequiredService<CustomerDbContext>());
+        services.AddScoped<ICustomerNumberGenerator, CustomerNumberGenerator>();
+        services.AddScoped<IAuditTrail, AuditTrail>();
 
         // One generic repository for every aggregate root.
         services.AddScoped(typeof(IRepository<,>), typeof(Repository<,>));

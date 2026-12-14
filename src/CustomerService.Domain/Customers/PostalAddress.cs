@@ -41,11 +41,7 @@ public sealed record PostalAddress
         string? postalCode,
         string? countryCode)
     {
-        var country = countryCode?.Trim().ToUpperInvariant() ?? string.Empty;
-        if (country.Length != 2 || !country.All(char.IsAsciiLetterUpper))
-        {
-            throw new DomainException("address.country_invalid", "Country must be a two-letter ISO 3166-1 code, e.g. SG.");
-        }
+        var country = Guard.CountryCode(countryCode, "address.country_invalid", "Country");
 
         return new PostalAddress(
             Guard.NotEmpty(line1, "address.line1_invalid", "Address line 1", LineMaxLength),

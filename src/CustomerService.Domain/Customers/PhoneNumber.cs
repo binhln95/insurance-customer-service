@@ -23,7 +23,7 @@ public sealed partial record PhoneNumber
         {
             throw new DomainException(
                 "customer.phone_invalid",
-                $"'{value}' is not a valid phone number. Use international format, e.g. +6561234567.");
+                "Not a valid phone number. Use international format, e.g. +6561234567.");
         }
 
         return new PhoneNumber(normalized);

@@ -1,3 +1,5 @@
+using CustomerService.Application.Common.Security;
+
 namespace CustomerService.Api.Auth;
 
 /// <summary>
@@ -6,10 +8,15 @@ namespace CustomerService.Api.Auth;
 /// </summary>
 public static class Permissions
 {
-    public const string CustomerRead = "customer:read";
-    public const string CustomerCreate = "customer:create";
-    public const string CustomerUpdate = "customer:update";
-    public const string CustomerDeactivate = "customer:deactivate";
+    public const string CustomerRead = CustomerPermissions.Read;
+    public const string CustomerCreate = CustomerPermissions.Create;
+    public const string CustomerUpdate = CustomerPermissions.Update;
+    public const string CustomerDeactivate = CustomerPermissions.Deactivate;
 
-    public static readonly IReadOnlyList<string> All = [CustomerRead, CustomerCreate, CustomerUpdate, CustomerDeactivate];
+    /// <summary>Full identification numbers. Not in the Identity catalog yet.</summary>
+    public const string CustomerReadSensitive = CustomerPermissions.ReadSensitive;
+
+    public const string AuditRead = CustomerPermissions.AuditRead;
+
+    public static IReadOnlyList<string> All => CustomerPermissions.All;
 }

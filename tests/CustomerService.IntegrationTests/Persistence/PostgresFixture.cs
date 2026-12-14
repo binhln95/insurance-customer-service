@@ -13,13 +13,18 @@ public sealed class PostgresFixture : IAsyncLifetime
 
     public MutableClock Clock { get; } = new();
 
+    /// <summary>The user recorded as the actor in audit records.</summary>
+    public TestUser Actor { get; } = new();
+
+    public string ConnectionString => _container.GetConnectionString();
+
     /// <summary>A context that sees only <paramref name="tenantId"/>'s customers, as an API request for that tenant would.</summary>
     public CustomerDbContext CreateContext(Guid tenantId)
     {
         var options = new DbContextOptionsBuilder<CustomerDbContext>();
         options.UseCustomerDatabase(_container.GetConnectionString());
 
-        return new CustomerDbContext(options.Options, Clock, new FixedTenant(tenantId));
+        return new CustomerDbContext(options.Options, Clock, new FixedTenant(tenantId), Actor);
     }
 
     public async Task InitializeAsync()
@@ -35,6 +40,13 @@ public sealed class PostgresFixture : IAsyncLifetime
     {
         public Guid? TenantId => tenantId;
     }
+}
+
+public sealed class TestUser : ICurrentUser
+{
+    public string? UserId { get; set; } = "user-under-test";
+
+    public bool HasPermission(string permission) => true;
 }
 
 public sealed class MutableClock : IDateTimeProvider

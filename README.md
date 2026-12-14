@@ -31,7 +31,7 @@ TOKEN=$(curl -s http://localhost:5007/graphql -H 'Content-Type: application/json
 curl -s http://localhost:5001/graphql \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" \
-  -d '{"query":"mutation { registerCustomer(input: {firstName: \"Jane\", lastName: \"Doe\", dateOfBirth: \"1990-05-17\", gender: FEMALE, email: \"jane@example.com\", address: {type: RESIDENTIAL, line1: \"1 Raffles Place\", city: \"Singapore\", countryCode: \"SG\"}}) { id fullName addresses { city isPrimary } } }"}'
+  -d '{"query":"mutation { registerIndividualCustomer(input: {firstName: \"Jane\", lastName: \"Doe\", dateOfBirth: \"1990-05-17\", gender: FEMALE, contacts: [{type: EMAIL, value: \"jane@example.com\"}], addresses: [{type: RESIDENTIAL, line1: \"1 Raffles Place\", city: \"Singapore\", countryCode: \"SG\"}], activate: true}) { id customerNumber status displayName } }"}'
 ```
 
 Open `http://localhost:5001/graphql/` in a browser for the Nitro IDE (schema explorer and query editor). Add the `Authorization` header there too.
@@ -87,27 +87,32 @@ Layout inside each layer:
 ```
 CustomerService.Domain/
 ├── Common/                   # Entity, AggregateRoot, DomainEvent, DomainException, Guard, Uuid7
-└── Customers/                # Customer (root), CustomerAddress (child), value objects, events, enums
+└── Customers/                # Customer (root), profiles, contacts, addresses, identifications, value objects, events
 CustomerService.Application/
 ├── Common/
 │   ├── Behaviors/            # MediatR pipeline: logging, validation
-│   ├── Exceptions/           # Validation, NotFound, Conflict, Concurrency, Forbidden
-│   ├── Interfaces/           # IRepository / IReadRepository, IUnitOfWork, ITenantContext, IDateTimeProvider
+│   ├── Exceptions/           # Validation, NotFound, Conflict, DuplicateCustomer, Concurrency, Forbidden
+│   ├── Interfaces/           # IRepository, IUnitOfWork, ITenantContext, ICurrentUser, ICustomerNumberGenerator, IAuditTrail
+│   ├── Security/             # CustomerPermissions
 │   ├── Models/               # PagedResult<T>
 │   ├── Messaging/            # ICommand / IQuery / handler abstractions
 │   └── Specifications/       # ISpecification<T>, Specification<T>
 └── Features/Customers/
-    ├── Common/               # CustomerDto, AddressInput, shared validation rules
-    ├── Specifications/       # CustomerByEmailSpec, CustomerSearchSpec
-    └── <UseCase>/            # <UseCase>Command|Query, sealed handler, validator
+    ├── Common/               # CustomerDto, inputs, shared validation rules, ChangeCustomerHandlerBase
+    ├── Specifications/       # CustomerSearchSpec, CustomerByNumberSpec, uniqueness specs
+    ├── Duplicates/           # Duplicate detection and its dry-run query
+    └── <Area>/               # Registration, Profile, Lifecycle, Contacts, Addresses, Identifications, Queries:
+                              #   each command/query with its validator and sealed handler
 CustomerService.Infrastructure/
 ├── Persistence/
 │   ├── Configurations/       # EF Core mappings
 │   ├── Converters/           # Strongly-typed ids, value objects, snake_case enums
 │   ├── Migrations/
-│   ├── Outbox/
+│   ├── Audit/                # AuditRecord, IAuditTrail reader
+│   ├── Numbering/            # Per-tenant customer number counter
+│   ├── Outbox/               # OutboxMessage, EventEnvelope (published event contract)
 │   ├── Repositories/         # Repository<TAggregate, TId>, SpecificationEvaluator
-│   └── CustomerDbContext.cs  # Unit of work, tenant filter, versioning, outbox
+│   └── CustomerDbContext.cs  # Unit of work, tenant filter, versioning, outbox, audit
 └── Services/
 CustomerService.Api/
 ├── Auth/                     # JWT validation, permission policies, tenant from token
@@ -116,24 +121,50 @@ CustomerService.Api/
 
 ## Domain model (DDD)
 
-`Customer` is the only aggregate. It is loaded and saved as a whole, and its addresses are changed only through methods on it.
+Requirements: [doc/insurance-customer-service-business-domain.md](doc/insurance-customer-service-business-domain.md). Decisions on its open points: [doc/customer-domain-decisions.md](doc/customer-domain-decisions.md).
+
+`Customer` is the only aggregate. It is loaded and saved as a whole, and its profile, contacts, addresses and identifications change only through methods on it.
 
 | Concept | Kind | Rules (invariants) |
 |---|---|---|
-| `Customer` | Aggregate root | Belongs to exactly one tenant (`TenantId`, from Identity). Date of birth is not in the future and at most 130 years ago. A **deactivated** customer cannot be changed until it is reactivated. Deactivation needs a reason. Deactivating or reactivating twice does nothing. |
-| `CustomerAddress` | Child entity | At most 10 per customer. **Exactly one is primary** whenever there are any: the first address added always becomes primary, and removing the primary promotes the oldest remaining address. |
-| `PersonName` | Value object | First and last name required, middle name optional (blank becomes none). Each at most 100 characters. |
-| `Email` | Value object | Trimmed and lower-cased. Unique among a tenant's customers. |
-| `PhoneNumber` | Value object | Stored in E.164 form: `+65 6123-4567` becomes `+6561234567`. |
-| `PostalAddress` | Value object | Line 1 and city required. Country is an ISO 3166-1 alpha-2 code (`SG`, `VN`) and is upper-cased. |
+| `Customer` | Aggregate root | Belongs to exactly one tenant. `Type` is `Individual` or `Corporate`, with exactly the matching profile. Has a `CustomerNumber`, unique in the tenant. Never deleted. |
+| Lifecycle | `CustomerStatus` | `Registered` → `Activate` → `Active` → `Deactivate` (reason) → `Inactive` → `Reactivate` (reason) → `Active`. Activation needs a contact and an address (corporate: a `Registered` address), and an active customer keeps them. An inactive customer is read-only. |
+| `IndividualProfile` | Value object | Name (first and last required), date of birth (not in the future, at most 130 years ago), gender, optional nationality. Changing the name or date of birth needs a reason. |
+| `CorporateProfile` | Value object | Legal name, optional trading name, registration number + country (unique in the tenant), optional tax number and incorporation date. Changing the legal name, registration or tax number needs a reason. |
+| `CustomerContact` | Child entity | Email or phone, normalized. At most 10; no duplicates; one primary per type. |
+| `CustomerAddress` | Child entity | At most 10. Exactly one is primary whenever there are any. |
+| `CustomerIdentification` | Child entity | Document type, number (normalized: upper-case, no separators), issuing country, expiry. One document belongs to one customer of a tenant. Changing or removing one needs a reason. The number is masked for callers without `customer:read_sensitive` and never logged or put in events. |
+| `CustomerNumber` | Value object | `CUS-` + at least 8 digits, from a per-tenant counter: increasing, never reused, may have gaps. |
+
+Insurance roles (policyholder, insured, beneficiary, payer, claimant) are not customer types: Policy and Claims hold them and reference `CustomerId`. `CustomerId` is never an Identity `UserId`.
 
 Building blocks:
 
-- **Strongly-typed ids** (`CustomerId`, `AddressId`) are UUIDv7, so new rows append to the end of indexes.
+- **Strongly-typed ids** (`CustomerId`, `AddressId`, `ContactId`, `IdentificationId`) are UUIDv7, so new rows append to the end of indexes.
 - **Value objects** validate on creation, so an invalid instance cannot exist. They compare by value (C# records).
-- **Domain events** (`CustomerRegistered`, `CustomerAddressAdded`, `CustomerDeactivated`, …) are raised by the root and saved to the outbox. They carry ids only, never personal data, because they may be published to other services.
-- **Rule violations** throw `DomainException` with a stable `Code`, such as `customer.deactivated`.
+- **Domain events** (`CustomerRegistered`, `CustomerActivated`, `CustomerDeactivated`, `CustomerProfileUpdated`, `CustomerContactUpdated`, `CustomerAddressUpdated`, `CustomerIdentificationUpdated`) carry the customer id, tenant and changed field names, never personal data.
+- **Rule violations** throw `DomainException` with a stable `Code`, such as `customer.inactive`.
 - **Time** is passed in (`DateTime utcNow`) and never read inside the domain, so domain tests are deterministic.
+
+**Duplicate detection** runs before every registration, on exact matches within the tenant:
+
+| Customer type | Definite: registration refused | Likely: caller must acknowledge |
+|---|---|---|
+| Individual | Same identification (type, number, issuing country) | Same first + last name + date of birth; same email; same phone |
+| Corporate | Same registration number + country | Same legal name; same tax number; same email; same phone |
+
+Acknowledged matches are recorded in the `CustomerRegistered` event and audit trail. `potentialDuplicateCustomers` runs the check without registering.
+
+**Audit trail.** Every domain event also becomes an `audit_records` row in the same transaction: action, actor (the token's `sub`), reason, changed field names and the event data. Values are not copied, so personal data is not duplicated.
+
+**Published events.** `outbox_messages.payload` holds the versioned envelope other services will receive:
+
+```json
+{ "eventId": "…", "eventType": "CustomerRegistered", "schemaVersion": 1, "occurredAt": "2026-12-14T10:00:00Z",
+  "tenantId": "…", "data": { "customerId": "…", "customerNumber": "CUS-00000001", "customerType": "Individual", "acknowledgedDuplicateOf": [] } }
+```
+
+Free-text reasons stay in the audit trail and are not published. Delivery will be at least once: consumers deduplicate by `eventId`.
 
 ## Generic repository
 
@@ -172,14 +203,15 @@ Handlers depend on `IRepository<Customer, CustomerId>` for writes and `IReadRepo
 ```csharp
 public sealed class CustomerSearchSpec : Specification<Customer>
 {
-    public CustomerSearchSpec(string? name, Email? email, CustomerStatus? status, int page, int pageSize)
+    public CustomerSearchSpec(CustomerSearchCriteria criteria, int page, int pageSize)
     {
-        if (!string.IsNullOrWhiteSpace(name)) Where(c => c.Name.LastName.ToLower().Contains(name.ToLower()) /* … */);
-        if (email is not null) Where(c => c.Email == email);       // Where() calls are combined with AND
-        if (status is { } s) Where(c => c.Status == s);
+        if (criteria.Type is { } type) Where(c => c.Type == type);   // Where() calls are combined with AND
+        if (criteria.Email is { } email)
+            Where(c => c.Contacts.Any(x => x.Type == ContactType.Email && x.Value == email));
+        if (criteria.Status is { } s) Where(c => c.Status == s);
+        // … customer number, name, phone, identification number
 
-        AddOrderBy(c => c.Name.LastName);
-        AddOrderBy(c => c.Name.FirstName);
+        AddOrderBy(c => c.DisplayName);
         AddOrderBy(c => c.Id);                                       // stable order across pages
         ApplyPaging(page, pageSize);
         ApplyNoTracking();                                           // read-only results
@@ -202,22 +234,34 @@ What the generic repository relies on:
 PostgreSQL 16, schema `customer`, snake_case names. Only EF Core migrations in `src/CustomerService.Infrastructure/Persistence/Migrations` create and change the database.
 
 ```
-customers ──< customer_addresses      (owned by the customer; cascade delete)
-outbox_messages                        domain events waiting to be published
+customers ──┬── individual_profiles        (0..1; individuals)
+            ├── corporate_profiles         (0..1; corporate customers)
+            ├──< customer_contacts
+            ├──< customer_addresses
+            └──< customer_identifications  (all owned by the customer; cascade delete)
+customer_number_sequences                  last customer number issued, per tenant
+audit_records                              one row per domain event
+outbox_messages                            domain events waiting to be published
 ```
 
 | Table | Notes |
 |---|---|
-| `customers` | Name columns (`first_name`, `middle_name`, `last_name`) are the `PersonName` value object, stored in the same row. `email` is `citext`, unique per tenant (`ix_customers_tenant_id_email`). `ix_customers_tenant_id_name (tenant_id, last_name, first_name)` backs search; the migration creates it with raw SQL because EF Core cannot declare an index across an entity and its owned type. |
+| `customers` | Type, status, `customer_number` (unique per tenant, `ux_customers_tenant_id_customer_number`) and `display_name` (full or legal name, kept for sorting and search; indexed with `tenant_id`). |
+| `individual_profiles` / `corporate_profiles` | One profile table per customer type, so neither type carries the other's nullable columns. `corporate_profiles` has a copy of `tenant_id` for the unique registration number index (`ux_corporate_profiles_tenant_id_registration`). |
+| `customer_contacts` | Normalized value; indexed by value for search and duplicate detection. |
 | `customer_addresses` | One row per address. Its `PostalAddress` columns are stored in the same row. |
-| `outbox_messages` | `CustomerDbContext.SaveChangesAsync` writes every raised domain event here, in the same transaction as the change (transactional outbox). |
+| `customer_identifications` | Copy of `tenant_id` for the unique document index (`ux_customer_identifications_tenant_id_document`). |
+| `customer_number_sequences` | Incremented by one atomic upsert per registration, outside the registration transaction. |
+| `audit_records` | Tenant-filtered like customers. Written, never updated by the service. |
+| `outbox_messages` | The published event envelope, written in the same transaction as the change (transactional outbox). |
 
 How the code maps onto the tables:
 
 - **Shadow columns.** Aggregate roots get three columns that are kept out of the domain model: `created_at`, `updated_at` and `version`.
 - **`version` is the optimistic-concurrency token for the whole aggregate.** It is bumped on every save that changes the aggregate, including a change to an address row only. Two concurrent edits of the same customer therefore fail, and the API returns `CONCURRENCY_CONFLICT`.
 - **Enums** are stored as snake_case `text` (`active`, `residential`) with `CHECK` constraints, not Postgres `ENUM` types, so adding a value is a simple migration.
-- **Unique email race.** Two requests registering the same email at the same moment both pass the application check. The unique index then rejects the second, which is reported as `CONFLICT` (`customer.email_taken`), not as a server error.
+- **Uniqueness races.** Two requests claiming the same identification or registration number at the same moment can both pass the application check. The unique index then rejects the second, which is reported as `CONFLICT` (`customer.identification_taken`, `customer.registration_number_taken`), not as a server error.
+- **The `CustomerDomainModel` migration converts existing data.** Each existing customer becomes an individual with a profile, its email and phone as primary contacts, a customer number in creation order per tenant, and `deactivated` → `inactive`. Its `Down` refuses to run once corporate customers exist.
 
 Working with the database:
 
@@ -244,17 +288,22 @@ All operations are on `/graphql`, and every one requires an access token (`Autho
 
 | Operation | Permission | What it does |
 |---|---|---|
-| `customer(id)` | `customer:read` | The customer, or `null` if this tenant has no customer with that id. |
-| `customers(name, email, status, page = 1, pageSize = 20)` | `customer:read` | A page of customers sorted by last name, then first name. `name` matches part of any name; `email` must match exactly. `pageSize` is at most 100. |
-| `allCustomers(status)` | `customer:read` | Every customer of the tenant with full details (addresses included), sorted by last name, then first name. `status` is optional. Not paged: for large tenants use `customers`. |
-| `registerCustomer(input)` | `customer:create` | Creates a customer, optionally with a first address, which becomes primary. |
-| `updateCustomerPersonalDetails(input)` | `customer:update` | Name, date of birth, gender. |
-| `updateCustomerContactDetails(input)` | `customer:update` | Email and phone. A null phone removes it. |
-| `addCustomerAddress(input)` | `customer:update` | `makePrimary: true` makes it the primary address. |
-| `updateCustomerAddress(input)` / `removeCustomerAddress(input)` / `setPrimaryCustomerAddress(input)` | `customer:update` | |
-| `deactivateCustomer(input: {customerId, reason})` / `reactivateCustomer(input)` | `customer:deactivate` | |
+| `customer(id)` / `customerByNumber(customerNumber)` | `customer:read` | The customer, or `null` if this tenant has none. |
+| `customers(customerNumber, type, name, email, phone, identificationNumber, status, page = 1, pageSize = 20)` | `customer:read` | A page of customers sorted by display name. `name` matches part of the full, legal or trading name; the others match exactly. `identificationNumber` also needs `customer:read_sensitive`. `pageSize` is at most 100. |
+| `allCustomers(status)` | `customer:read` | Every customer of the tenant with full details. Not paged: for large tenants use `customers`. |
+| `potentialDuplicateCustomers(individual \| corporate)` | `customer:create` | Duplicate detection without registering. Takes a registration input. |
+| `registerIndividualCustomer(input)` / `registerCorporateCustomer(input)` | `customer:create` | Creates a customer with optional contacts, addresses (first is primary) and identifications. `REGISTERED` unless `activate: true`. `acknowledgePotentialDuplicates: true` registers despite likely matches. |
+| `updateIndividualProfile(input)` / `updateCorporateProfile(input)` | `customer:update` | Replaces the profile. `reason` is required for name, birth date, registration or tax number changes. |
+| `activateCustomer(input)` | `customer:update` | `REGISTERED` → `ACTIVE`. |
+| `deactivateCustomer(input: {customerId, reason})` / `reactivateCustomer(input: {customerId, reason})` | `customer:deactivate` | → `INACTIVE` / `INACTIVE` → `ACTIVE`. |
+| `addCustomerContact` / `updateCustomerContact` / `removeCustomerContact` / `setPrimaryCustomerContact` | `customer:update` | Emails and phones. |
+| `addCustomerAddress` / `updateCustomerAddress` / `removeCustomerAddress` / `setPrimaryCustomerAddress` | `customer:update` | `makePrimary: true` makes a new address primary. |
+| `addCustomerIdentification` / `updateCustomerIdentification` / `removeCustomerIdentification` | `customer:update` | Update and remove need a `reason`. |
 
-Every mutation returns the customer as it is after the change. Addresses are listed primary first.
+Every mutation returns the customer as it is after the change. Field-level rules on `Customer`:
+
+- `identifications.number` needs `customer:read_sensitive`; everyone else uses `maskedNumber` (`*****567D`).
+- `auditTrail(page, pageSize)` needs `audit:read`: who changed what, when and why, newest first.
 
 **Federation.** `Customer` is an entity with `@key(fields: "id")`. Another subgraph can return a `Customer` by id, and the gateway resolves its other fields here through `_entities`. Reading any `Customer` field requires `customer:read`, including through `_entities`.
 
@@ -265,9 +314,11 @@ Every mutation returns the customer as it is after the change. Addresses are lis
 | `AUTH_NOT_AUTHENTICATED` | No token, or the token is invalid or expired. |
 | `AUTH_NOT_AUTHORIZED` | The token lacks the permission or the `tenant_id` claim. |
 | `VALIDATION_ERROR` | Malformed input. `extensions.errors` lists `{ property, messages }`. |
-| `DOMAIN_ERROR` | A business rule was violated. `extensions.reason` holds the rule, e.g. `customer.deactivated`, `customer.too_many_addresses`, `customer.phone_invalid`. |
+| `DOMAIN_ERROR` | A business rule was violated. `extensions.reason` holds the rule, e.g. `customer.inactive`, `customer.activation_requirements_not_met`, `customer.reason_required`, `customer.phone_invalid`. |
 | `NOT_FOUND` | A mutation targeted a customer this tenant does not have. |
-| `CONFLICT` | `extensions.reason = customer.email_taken`: another customer of the tenant uses this email. |
+| `POTENTIAL_DUPLICATE` | Registration found likely duplicates. `extensions.matches` lists `{ customerId, customerNumber, type, status, isDefinite, reasons }`. Review, then resubmit with `acknowledgePotentialDuplicates: true`. |
+| `DUPLICATE_CUSTOMER` | The identification or registration number already belongs to another customer. Cannot be overridden. |
+| `CONFLICT` | `extensions.reason` is `customer.identification_taken` or `customer.registration_number_taken`. |
 | `CONCURRENCY_CONFLICT` | Someone else changed the customer at the same time. Reload and retry. |
 
 ### Authentication
@@ -284,7 +335,7 @@ client ──Bearer──► Customer ──(first request, cached)──► {Jw
 - **Keys come from Identity.** On first use, and when a token carries an unknown key id, the handler downloads discovery and the JWKS from `Jwt:Authority`. Identity can rotate its key without any change here.
 - **What is checked:** RS256 signature, `iss` = `Jwt:Issuer`, `aud` = `Jwt:Audience`, expiry (30 s clock skew). Anything else returns `AUTH_NOT_AUTHENTICATED`.
 - **`Authority` vs `Issuer`:** `Authority` is the URL this service uses to *reach* Identity (localhost, a Docker or internal host name). `Issuer` is the `iss` written *in* the token. They may differ.
-- **Claims used:** `tenant_id` (whose customers are visible) and `permission` (one claim per permission), checked by one policy per `customer:*` permission. Missing permission returns `AUTH_NOT_AUTHORIZED`.
+- **Claims used:** `sub` (the actor in the audit trail), `tenant_id` (whose customers are visible) and `permission` (one claim per permission), checked by one policy per permission. Missing permission returns `AUTH_NOT_AUTHORIZED`.
 - **Trade-off:** a token stays valid until it expires (Identity issues 15-minute tokens), even after logout or a permission change.
 
 | Setting | Where | Value |
@@ -300,10 +351,11 @@ client ──Bearer──► Customer ──(first request, cached)──► {Jw
 dotnet test                                # Docker must be running (integration tests use Testcontainers)
 ```
 
-- **Unit tests** cover domain invariants and value objects, specifications evaluated in memory, a handler with NSubstitute, validators, and the architecture rules.
+- **Unit tests** cover the domain (lifecycle, profiles, contacts, addresses, identifications, customer numbers), registration with duplicate detection (NSubstitute), specifications evaluated in memory, validators, and the architecture rules.
 - **Integration tests** start their own throwaway Postgres container and apply the real migrations. They do not use the compose database.
-  - `GenericRepositoryTests` covers the generic repository: round trip with owned children, tenant isolation, version bumps on child-only changes, concurrency, the email unique index, and specification paging and sorting in SQL.
-  - `CustomerGraphQLTests` drives the real API with RS256 tokens: every use case, the error codes, tenant isolation, permissions, federation (`_service` and `_entities`), and authentication. A fake Identity (`FakeIdentityService`) serves discovery and JWKS through the JWT handler's HTTP channel, so the real key download runs. Tokens signed with an unknown key or a shared secret, tampered, expired, or from another issuer or audience are rejected.
+  - `GenericRepositoryTests` covers persistence: both customer types round trip, customer numbers (sequential, concurrent), the outbox envelope (no personal data), the audit trail, tenant isolation, version bumps on child-only changes, concurrency, the unique indexes, search and duplicate detection in SQL.
+  - `MigrationTests` applies the first migration, inserts customers in the old schema, upgrades, and checks the backfill; it also reverts the migration.
+  - `CustomerGraphQLTests` drives the real API with RS256 tokens: registration of both types, lifecycle, reasons, contacts, identification masking, duplicates, audit trail, search, the error codes, tenant isolation, permissions, federation (`_service` and `_entities`), and authentication. A fake Identity (`FakeIdentityService`) serves discovery and JWKS through the JWT handler's HTTP channel, so the real key download runs. Tokens signed with an unknown key or a shared secret, tampered, expired, or from another issuer or audience are rejected.
 
 CI/CD (`.github/workflows/ci-cd.yml`) builds and runs both test projects on every push and pull request to `main`. On `main` it then deploys to the dev environment on AWS: see [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md).
 
@@ -311,5 +363,6 @@ CI/CD (`.github/workflows/ci-cd.yml`) builds and runs both test projects on ever
 
 - **Customer self-service is not scoped.** In Identity's RBAC catalog the `CUSTOMER` role holds `customer:read`, so a signed-in end customer can currently read every customer in their tenant. Before exposing this to end customers, link a customer to its Identity user and restrict `CUSTOMER` callers to their own record.
 - **The outbox has no publisher.** Events are stored in `outbox_messages`, but nothing sends them to SNS yet.
-- **Personal data.** Names, dates of birth, emails, phones and addresses are stored in plain columns. Decide on encryption at rest, retention and the right to erasure (anonymisation) before real data arrives.
-- **Gateway.** The subgraph is not yet listed in `insurance-graphql-gateway`. Add it to `config/development.yaml` (routing URL `http://host.docker.internal:5001/graphql`) and snapshot its schema.
+- **Personal data.** Names, dates of birth, emails, phones, addresses and identification numbers are stored in plain columns. Decide on column encryption (at least for identification numbers), audit retention and the right to erasure (anonymisation) before real data arrives.
+- **`customer:read_sensitive` is not in Identity's RBAC catalog yet.** Until it is added there and granted to a role, nobody sees full identification numbers or can search by them (except local development with `Auth:Disabled`).
+- **Gateway schema.** After this service's schema changes, run `make sync` in `insurance-graphql-gateway` so the supergraph picks it up.

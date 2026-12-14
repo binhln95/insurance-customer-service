@@ -7,36 +7,29 @@ namespace CustomerService.IntegrationTests.Api;
 public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<CustomerApiFactory>
 {
     private const string CustomerFields = """
-        id tenantId firstName middleName lastName fullName dateOfBirth gender email phoneNumber status deactivationReason
-        addresses { id type line1 line2 city region postalCode countryCode isPrimary }
+        id tenantId customerNumber type status displayName activatedAt deactivationReason primaryEmail primaryPhone
+        individual { firstName middleName lastName fullName dateOfBirth gender nationality }
+        corporate { legalName tradingName registrationNumber registrationCountry taxIdentificationNumber incorporationDate }
+        contacts { id type value isPrimary }
+        addresses { id type line1 city postalCode countryCode isPrimary }
+        identifications { id type maskedNumber issuingCountry expiryDate }
         """;
 
-    private const string RegisterMutation = $$"""
-        mutation Register($input: RegisterCustomerInput!) { registerCustomer(input: $input) { {{CustomerFields}} } }
+    private const string RegisterIndividual = $$"""
+        mutation($input: RegisterIndividualCustomerInput!) { registerIndividualCustomer(input: $input) { {{CustomerFields}} } }
+        """;
+
+    private const string RegisterCorporate = $$"""
+        mutation($input: RegisterCorporateCustomerInput!) { registerCorporateCustomer(input: $input) { {{CustomerFields}} } }
         """;
 
     private const string GetQuery = $$"""
-        query Get($id: UUID!) { customer(id: $id) { {{CustomerFields}} } }
+        query($id: UUID!) { customer(id: $id) { {{CustomerFields}} } }
         """;
 
     private readonly Guid _tenant = Guid.NewGuid();
 
     private GraphQLClient Admin => factory.GraphQL(TestTokens.For(_tenant, TestTokens.AllCustomerPermissions));
-
-    private static object RegisterInput(string? email = null, object? address = null) => new
-    {
-        input = new
-        {
-            firstName = "Jane",
-            middleName = (string?)null,
-            lastName = "Doe",
-            dateOfBirth = "1990-05-17",
-            gender = "FEMALE",
-            email = email ?? $"jane.{Guid.NewGuid():N}@example.com",
-            phoneNumber = "+65 6123 4567",
-            address,
-        },
-    };
 
     private static readonly object SingaporeAddress = new
     {
@@ -47,162 +40,318 @@ public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<Cu
         countryCode = "sg",
     };
 
-    private async Task<JsonElement> RegisterAsync(string? email = null, object? address = null)
+    private static object IndividualInput(
+        string first = "Jane",
+        string last = "Doe",
+        string? email = null,
+        bool activate = true,
+        bool acknowledge = false,
+        string? nationalId = null,
+        string? phone = null) => new
     {
-        var result = await Admin.SendAsync(RegisterMutation, RegisterInput(email, address));
+        input = new
+        {
+            firstName = first,
+            lastName = last,
+            dateOfBirth = "1990-05-17",
+            gender = "FEMALE",
+            nationality = "sg",
+            contacts = new object[]
+            {
+                new { type = "EMAIL", value = email ?? $"{first}.{Guid.NewGuid():N}@example.com" },
+                new { type = "PHONE", value = phone ?? $"+65 9{Random.Shared.Next(1_000_000, 9_999_999)}" },
+            },
+            addresses = new[] { SingaporeAddress },
+            identifications = nationalId is null
+                ? Array.Empty<object>()
+                : [new { type = "NATIONAL_ID", number = nationalId, issuingCountry = "SG" }],
+            activate,
+            acknowledgePotentialDuplicates = acknowledge,
+        },
+    };
+
+    private static object CorporateInput(string registrationNumber, bool withRegisteredAddress = false) => new
+    {
+        input = new
+        {
+            legalName = "Acme Pte. Ltd.",
+            tradingName = "Acme",
+            registrationNumber,
+            registrationCountry = "SG",
+            incorporationDate = "2019-04-01",
+            contacts = new[] { new { type = "EMAIL", value = $"finance.{Guid.NewGuid():N}@acme.example.com" } },
+            addresses = withRegisteredAddress
+                ? new object[] { new { type = "REGISTERED", line1 = "2 Shenton Way", city = "Singapore", countryCode = "SG" } }
+                : [new { type = "MAILING", line1 = "PO Box 1", city = "Singapore", countryCode = "SG" }],
+        },
+    };
+
+    private async Task<JsonElement> RegisterAsync(object? input = null, GraphQLClient? client = null)
+    {
+        var result = await (client ?? Admin).SendAsync(RegisterIndividual, input ?? IndividualInput());
         result.HasErrors.Should().BeFalse(result.ToString());
-        return result.Data("registerCustomer");
+        return result.Data("registerIndividualCustomer");
     }
 
+    private static Guid Id(JsonElement customer) => customer.GetProperty("id").GetGuid();
+
     [Fact]
-    public async Task Register_then_read_back_by_id()
+    public async Task Register_an_individual_then_read_it_back_by_id_and_number()
     {
-        var registered = await RegisterAsync(address: SingaporeAddress);
+        var registered = await RegisterAsync();
 
         registered.GetProperty("tenantId").GetGuid().Should().Be(_tenant);
-        registered.GetProperty("fullName").GetString().Should().Be("Jane Doe");
-        registered.GetProperty("phoneNumber").GetString().Should().Be("+6561234567");
+        registered.GetProperty("type").GetString().Should().Be("INDIVIDUAL");
         registered.GetProperty("status").GetString().Should().Be("ACTIVE");
-        var address = registered.GetProperty("addresses")[0];
-        address.GetProperty("countryCode").GetString().Should().Be("SG");
-        address.GetProperty("isPrimary").GetBoolean().Should().BeTrue();
+        registered.GetProperty("customerNumber").GetString().Should().MatchRegex("^CUS-\\d{8}$");
+        registered.GetProperty("displayName").GetString().Should().Be("Jane Doe");
+        registered.GetProperty("individual").GetProperty("nationality").GetString().Should().Be("SG");
+        registered.GetProperty("corporate").ValueKind.Should().Be(JsonValueKind.Null);
+        registered.GetProperty("primaryPhone").GetString().Should().MatchRegex(@"^\+659\d{7}$", "separators are removed");
+        registered.GetProperty("addresses")[0].GetProperty("isPrimary").GetBoolean().Should().BeTrue();
 
-        var fetched = await Admin.SendAsync(GetQuery, new { id = registered.GetProperty("id").GetGuid() });
+        var byId = await Admin.SendAsync(GetQuery, new { id = Id(registered) });
+        byId.Data("customer").GetProperty("primaryEmail").GetString().Should().Be(registered.GetProperty("primaryEmail").GetString());
 
-        fetched.Data("customer").GetProperty("email").GetString().Should().Be(registered.GetProperty("email").GetString());
+        var byNumber = await Admin.SendAsync(
+            "query($n: String!) { customerByNumber(customerNumber: $n) { id } }",
+            new { n = registered.GetProperty("customerNumber").GetString()!.ToLowerInvariant() });
+        byNumber.Data("customerByNumber").GetProperty("id").GetGuid().Should().Be(Id(registered));
     }
 
     [Fact]
-    public async Task Address_lifecycle_keeps_exactly_one_primary()
+    public async Task Customer_numbers_increase_within_the_tenant()
     {
-        var customer = await RegisterAsync(address: SingaporeAddress);
-        var id = customer.GetProperty("id").GetGuid();
-        var firstAddressId = customer.GetProperty("addresses")[0].GetProperty("id").GetGuid();
+        var first = (await RegisterAsync()).GetProperty("customerNumber").GetString();
+        var second = (await RegisterAsync(IndividualInput("John", "Smith"))).GetProperty("customerNumber").GetString();
+
+        first.Should().Be("CUS-00000001");
+        second.Should().Be("CUS-00000002");
+    }
+
+    [Fact]
+    public async Task Corporate_customer_needs_a_registered_address_before_activation()
+    {
+        var result = await Admin.SendAsync(RegisterCorporate, CorporateInput("201912345K"));
+        result.HasErrors.Should().BeFalse(result.ToString());
+        var corporate = result.Data("registerCorporateCustomer");
+        corporate.GetProperty("status").GetString().Should().Be("REGISTERED");
+        corporate.GetProperty("corporate").GetProperty("legalName").GetString().Should().Be("Acme Pte. Ltd.");
+        var id = Id(corporate);
+
+        const string activate = "mutation($id: UUID!) { activateCustomer(input: { customerId: $id }) { status } }";
+        var refused = await Admin.SendAsync(activate, new { id });
+        refused.ErrorCode.Should().Be("DOMAIN_ERROR");
+        refused.Extension("reason").Should().Be("customer.activation_requirements_not_met");
 
         var added = await Admin.SendAsync(
             """
-            mutation Add($input: AddCustomerAddressInput!) {
-              addCustomerAddress(input: $input) { addresses { id city isPrimary } }
+            mutation($id: UUID!) {
+              addCustomerAddress(input: { customerId: $id, address: { type: REGISTERED, line1: "2 Shenton Way", city: "Singapore", countryCode: "SG" } }) { id }
             }
             """,
-            new
-            {
-                input = new
-                {
-                    customerId = id,
-                    makePrimary = true,
-                    address = new { type = "MAILING", line1 = "5 Le Loi", city = "Ho Chi Minh City", countryCode = "VN" },
-                },
-            });
+            new { id });
         added.HasErrors.Should().BeFalse(added.ToString());
-        var addresses = added.Data("addCustomerAddress").GetProperty("addresses");
-        addresses[0].GetProperty("city").GetString().Should().Be("Ho Chi Minh City", "the primary address is listed first");
-        addresses[0].GetProperty("isPrimary").GetBoolean().Should().BeTrue();
-        addresses[1].GetProperty("isPrimary").GetBoolean().Should().BeFalse();
 
-        var removed = await Admin.SendAsync(
-            """
-            mutation Remove($input: RemoveCustomerAddressInput!) {
-              removeCustomerAddress(input: $input) { addresses { id isPrimary } }
-            }
-            """,
-            new { input = new { customerId = id, addressId = addresses[0].GetProperty("id").GetGuid() } });
-        removed.HasErrors.Should().BeFalse(removed.ToString());
-        var remaining = removed.Data("removeCustomerAddress").GetProperty("addresses");
-        remaining.GetArrayLength().Should().Be(1);
-        remaining[0].GetProperty("id").GetGuid().Should().Be(firstAddressId);
-        remaining[0].GetProperty("isPrimary").GetBoolean().Should().BeTrue();
+        (await Admin.SendAsync(activate, new { id })).Data("activateCustomer").GetProperty("status").GetString().Should().Be("ACTIVE");
     }
 
     [Fact]
-    public async Task Search_pages_through_the_tenants_customers()
+    public async Task Lifecycle_deactivate_makes_the_customer_read_only_until_reactivated()
     {
-        for (var i = 0; i < 3; i++)
+        var id = Id(await RegisterAsync());
+
+        var deactivated = await Admin.SendAsync(
+            "mutation($id: UUID!) { deactivateCustomer(input: { customerId: $id, reason: \"Customer request\" }) { status deactivationReason } }",
+            new { id });
+        deactivated.Data("deactivateCustomer").GetProperty("status").GetString().Should().Be("INACTIVE");
+
+        var change = await Admin.SendAsync(
+            "mutation($id: UUID!) { addCustomerContact(input: { customerId: $id, contact: { type: EMAIL, value: \"new@example.com\" } }) { id } }",
+            new { id });
+        change.ErrorCode.Should().Be("DOMAIN_ERROR");
+        change.Extension("reason").Should().Be("customer.inactive");
+
+        var reactivated = await Admin.SendAsync(
+            "mutation($id: UUID!) { reactivateCustomer(input: { customerId: $id, reason: \"Came back\" }) { status } }",
+            new { id });
+        reactivated.Data("reactivateCustomer").GetProperty("status").GetString().Should().Be("ACTIVE");
+    }
+
+    [Fact]
+    public async Task Changing_the_legal_name_requires_a_reason()
+    {
+        var id = Id(await RegisterAsync());
+        const string update = """
+            mutation($input: UpdateIndividualProfileInput!) { updateIndividualProfile(input: $input) { displayName } }
+            """;
+        object Input(string? reason) => new
         {
-            await RegisterAsync();
-        }
+            input = new { customerId = id, firstName = "Jane", lastName = "Smith", dateOfBirth = "1990-05-17", gender = "FEMALE", reason },
+        };
+
+        (await Admin.SendAsync(update, Input(null))).Extension("reason").Should().Be("customer.reason_required");
+
+        var renamed = await Admin.SendAsync(update, Input("Marriage certificate"));
+        renamed.Data("updateIndividualProfile").GetProperty("displayName").GetString().Should().Be("Jane Smith");
+    }
+
+    [Fact]
+    public async Task Contacts_keep_one_primary_per_type()
+    {
+        var customer = await RegisterAsync();
+        var id = Id(customer);
+
+        var added = await Admin.SendAsync(
+            """
+            mutation($id: UUID!) {
+              addCustomerContact(input: { customerId: $id, contact: { type: EMAIL, value: "Second@Example.com" }, makePrimary: true }) {
+                primaryEmail contacts { type value isPrimary }
+              }
+            }
+            """,
+            new { id });
+
+        var result = added.Data("addCustomerContact");
+        result.GetProperty("primaryEmail").GetString().Should().Be("second@example.com");
+        result.GetProperty("contacts").EnumerateArray()
+            .Count(c => c.GetProperty("type").GetString() == "EMAIL" && c.GetProperty("isPrimary").GetBoolean())
+            .Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Identification_numbers_are_masked_unless_the_caller_may_see_them()
+    {
+        var customer = await RegisterAsync(IndividualInput(nationalId: "S1234567D"));
+        var id = Id(customer);
+        customer.GetProperty("identifications")[0].GetProperty("maskedNumber").GetString().Should().Be("*****567D");
+
+        const string fullNumber = "query($id: UUID!) { customer(id: $id) { identifications { number } } }";
+
+        var withoutPermission = await Admin.SendAsync(fullNumber, new { id });
+        withoutPermission.ErrorCode.Should().Be("AUTH_NOT_AUTHORIZED");
+
+        var sensitive = factory.GraphQL(TestTokens.For(_tenant, "customer:read", "customer:read_sensitive"));
+        var withPermission = await sensitive.SendAsync(fullNumber, new { id });
+        withPermission.HasErrors.Should().BeFalse(withPermission.ToString());
+        withPermission.Data("customer").GetProperty("identifications")[0].GetProperty("number").GetString().Should().Be("S1234567D");
+
+        const string search = "{ customers(identificationNumber: \"s1234567-d\") { totalCount } }";
+        (await Admin.SendAsync(search)).ErrorCode.Should().Be("AUTH_NOT_AUTHORIZED");
+        (await sensitive.SendAsync(search)).Data("customers").GetProperty("totalCount").GetInt32().Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Likely_duplicates_must_be_acknowledged()
+    {
+        const string phone = "+65 6123 4567";
+        var existing = await RegisterAsync(IndividualInput(email: "jane.twin@example.com", phone: phone));
+
+        var check = await Admin.SendAsync(
+            "query($individual: RegisterIndividualCustomerInput) { potentialDuplicateCustomers(individual: $individual) { customerId reasons isDefinite } }",
+            new { individual = ((dynamic)IndividualInput(email: "jane.twin@example.com", phone: phone)).input });
+        check.HasErrors.Should().BeFalse(check.ToString());
+        var match = check.Data("potentialDuplicateCustomers")[0];
+        match.GetProperty("customerId").GetGuid().Should().Be(Id(existing));
+        match.GetProperty("reasons").EnumerateArray().Select(r => r.GetString())
+            .Should().BeEquivalentTo("SAME_NAME_AND_DATE_OF_BIRTH", "SAME_EMAIL", "SAME_PHONE");
+
+        var refused = await Admin.SendAsync(RegisterIndividual, IndividualInput(email: "jane.twin@example.com", phone: phone));
+        refused.ErrorCode.Should().Be("POTENTIAL_DUPLICATE");
+        refused.Root.GetProperty("errors")[0].GetProperty("extensions").GetProperty("matches")[0]
+            .GetProperty("customerId").GetGuid().Should().Be(Id(existing));
+
+        await RegisterAsync(IndividualInput(email: "jane.twin@example.com", phone: phone, acknowledge: true));
+    }
+
+    [Fact]
+    public async Task A_definite_duplicate_cannot_be_registered()
+    {
+        await RegisterAsync(IndividualInput(nationalId: "S7654321A"));
+
+        var result = await Admin.SendAsync(RegisterIndividual, IndividualInput("Someone", "Else", nationalId: "s 7654321 a", acknowledge: true));
+
+        result.ErrorCode.Should().Be("DUPLICATE_CUSTOMER");
+
+        var corporate = await Admin.SendAsync(RegisterCorporate, CorporateInput("202000001X"));
+        corporate.HasErrors.Should().BeFalse(corporate.ToString());
+        (await Admin.SendAsync(RegisterCorporate, CorporateInput("2020-00001-X"))).ErrorCode.Should().Be("DUPLICATE_CUSTOMER");
+    }
+
+    [Fact]
+    public async Task Audit_trail_records_who_changed_what_and_requires_audit_read()
+    {
+        var auditor = factory.GraphQL(TestTokens.ForSubject("user-123", _tenant, [.. TestTokens.AllCustomerPermissions, "audit:read"]));
+        var id = Id(await RegisterAsync(client: auditor));
+        await auditor.SendAsync(
+            "mutation($id: UUID!) { deactivateCustomer(input: { customerId: $id, reason: \"Fraud suspected\" }) { id } }",
+            new { id });
+
+        const string trail = "query($id: UUID!) { customer(id: $id) { auditTrail { totalCount items { action actorId reason changedFields } } } }";
+
+        (await Admin.SendAsync(trail, new { id })).ErrorCode.Should().Be("AUTH_NOT_AUTHORIZED");
+
+        var result = await auditor.SendAsync(trail, new { id });
+        result.HasErrors.Should().BeFalse(result.ToString());
+        var items = result.Data("customer").GetProperty("auditTrail").GetProperty("items");
+        var newest = items[0];
+        newest.GetProperty("action").GetString().Should().Be("CustomerDeactivated");
+        newest.GetProperty("actorId").GetString().Should().Be("user-123");
+        newest.GetProperty("reason").GetString().Should().Be("Fraud suspected");
+        items.EnumerateArray().Select(i => i.GetProperty("action").GetString()).Should().Contain("CustomerRegistered");
+    }
+
+    [Fact]
+    public async Task Search_filters_by_type_name_email_and_status()
+    {
+        var jane = await RegisterAsync(IndividualInput("Jane", "Searchable"));
+        await RegisterAsync(IndividualInput("John", "Searchable", activate: false));
+        await Admin.SendAsync(RegisterCorporate, CorporateInput("201988888S"));
 
         var result = await Admin.SendAsync(
             """
-            { customers(name: "doe", status: ACTIVE, page: 1, pageSize: 2) {
-                totalCount totalPages page pageSize hasNextPage items { id lastName } } }
-            """);
+            query($email: String) {
+              byName: customers(name: "searchable", pageSize: 1) { totalCount totalPages hasNextPage items { displayName } }
+              corporate: customers(type: CORPORATE) { totalCount }
+              registered: customers(status: REGISTERED, type: INDIVIDUAL) { items { displayName } }
+              byEmail: customers(email: $email) { items { id } }
+            }
+            """,
+            new { email = jane.GetProperty("primaryEmail").GetString()!.ToUpperInvariant() });
 
         result.HasErrors.Should().BeFalse(result.ToString());
-        var page = result.Data("customers");
-        page.GetProperty("totalCount").GetInt32().Should().Be(3);
-        page.GetProperty("totalPages").GetInt32().Should().Be(2);
-        page.GetProperty("hasNextPage").GetBoolean().Should().BeTrue();
-        page.GetProperty("items").GetArrayLength().Should().Be(2);
+        result.Data("byName").GetProperty("totalCount").GetInt32().Should().Be(2);
+        result.Data("byName").GetProperty("hasNextPage").GetBoolean().Should().BeTrue();
+        result.Data("byName").GetProperty("items")[0].GetProperty("displayName").GetString().Should().Be("Jane Searchable");
+        result.Data("corporate").GetProperty("totalCount").GetInt32().Should().Be(1);
+        result.Data("registered").GetProperty("items")[0].GetProperty("displayName").GetString().Should().Be("John Searchable");
+        result.Data("byEmail").GetProperty("items")[0].GetProperty("id").GetGuid().Should().Be(Id(jane));
     }
 
     [Fact]
-    public async Task All_customers_returns_every_customer_of_the_tenant_with_full_details()
+    public async Task All_customers_returns_every_customer_of_the_tenant()
     {
-        var withAddress = await RegisterAsync(address: SingaporeAddress);
-        var inactiveId = (await RegisterAsync()).GetProperty("id").GetGuid();
-        await Admin.SendAsync(
-            """mutation($input: DeactivateCustomerInput!) { deactivateCustomer(input: $input) { id } }""",
-            new { input = new { customerId = inactiveId, reason = "Duplicate record" } });
-        await factory.GraphQL(TestTokens.For(Guid.NewGuid(), TestTokens.AllCustomerPermissions))
-            .SendAsync(RegisterMutation, RegisterInput()); // another tenant's customer must not appear
+        await RegisterAsync(IndividualInput("Zoe", "Zimmer"));
+        await RegisterAsync(IndividualInput("Adam", "Abbott"));
 
-        var all = await Admin.SendAsync($$"""{ allCustomers { {{CustomerFields}} } }""");
+        var result = await Admin.SendAsync("{ allCustomers { displayName contacts { value } } }");
 
-        all.HasErrors.Should().BeFalse(all.ToString());
-        var customers = all.Data("allCustomers").EnumerateArray().ToList();
-        customers.Should().HaveCount(2);
-        customers.Should().OnlyContain(c => c.GetProperty("tenantId").GetGuid() == _tenant);
-        var full = customers.Single(c => c.GetProperty("id").GetGuid() == withAddress.GetProperty("id").GetGuid());
-        full.GetProperty("addresses")[0].GetProperty("city").GetString().Should().Be("Singapore");
-
-        var active = await Admin.SendAsync("{ allCustomers(status: ACTIVE) { id } }");
-        active.Data("allCustomers").EnumerateArray().Select(c => c.GetProperty("id").GetGuid())
-            .Should().Equal(withAddress.GetProperty("id").GetGuid());
-
-        var anonymous = await factory.GraphQL().SendAsync("{ allCustomers { id } }");
-        anonymous.ErrorCode.Should().Be("AUTH_NOT_AUTHENTICATED");
-    }
-
-    [Fact]
-    public async Task Deactivated_customer_rejects_changes_with_a_domain_error()
-    {
-        var id = (await RegisterAsync()).GetProperty("id").GetGuid();
-
-        var deactivated = await Admin.SendAsync(
-            """mutation($input: DeactivateCustomerInput!) { deactivateCustomer(input: $input) { status deactivationReason } }""",
-            new { input = new { customerId = id, reason = "Duplicate record" } });
-        deactivated.Data("deactivateCustomer").GetProperty("status").GetString().Should().Be("DEACTIVATED");
-
-        var update = await Admin.SendAsync(
-            """mutation($input: UpdateCustomerContactDetailsInput!) { updateCustomerContactDetails(input: $input) { id } }""",
-            new { input = new { customerId = id, email = "new@example.com" } });
-
-        update.ErrorCode.Should().Be("DOMAIN_ERROR");
-        update.Extension("reason").Should().Be("customer.deactivated");
-    }
-
-    [Fact]
-    public async Task Duplicate_email_in_the_tenant_is_a_conflict()
-    {
-        var email = $"dup.{Guid.NewGuid():N}@example.com";
-        await RegisterAsync(email);
-
-        var second = await Admin.SendAsync(RegisterMutation, RegisterInput(email.ToUpperInvariant()));
-
-        second.ErrorCode.Should().Be("CONFLICT");
-        second.Extension("reason").Should().Be("customer.email_taken");
+        result.HasErrors.Should().BeFalse(result.ToString());
+        result.Data("allCustomers").EnumerateArray().Select(c => c.GetProperty("displayName").GetString())
+            .Should().Equal("Adam Abbott", "Zoe Zimmer");
     }
 
     [Fact]
     public async Task Invalid_input_returns_every_validation_error()
     {
         var result = await Admin.SendAsync(
-            RegisterMutation,
-            new { input = new { firstName = "", lastName = "Doe", dateOfBirth = "1990-05-17", gender = "FEMALE", email = "nope" } });
+            RegisterIndividual,
+            new { input = new { firstName = "", lastName = "", dateOfBirth = "1990-01-01", gender = "MALE", nationality = "SGP" } });
 
         result.ErrorCode.Should().Be("VALIDATION_ERROR");
-        result.Extension("errors").Should().Contain("FirstName").And.Contain("Email");
+        result.Root.GetProperty("errors")[0].GetProperty("extensions").GetProperty("errors").EnumerateArray()
+            .Select(e => e.GetProperty("property").GetString())
+            .Should().BeEquivalentTo("FirstName", "LastName", "Nationality");
     }
 
     [Fact]
@@ -210,20 +359,18 @@ public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<Cu
     {
         var unknown = Guid.NewGuid();
 
-        var query = await Admin.SendAsync(GetQuery, new { id = unknown });
-        query.HasErrors.Should().BeFalse(query.ToString());
-        query.Data("customer").ValueKind.Should().Be(JsonValueKind.Null);
+        (await Admin.SendAsync(GetQuery, new { id = unknown })).Data("customer").ValueKind.Should().Be(JsonValueKind.Null);
 
         var mutation = await Admin.SendAsync(
-            """mutation($input: ReactivateCustomerInput!) { reactivateCustomer(input: $input) { id } }""",
-            new { input = new { customerId = unknown } });
+            "mutation($id: UUID!) { activateCustomer(input: { customerId: $id }) { id } }",
+            new { id = unknown });
         mutation.ErrorCode.Should().Be("NOT_FOUND");
     }
 
     [Fact]
     public async Task Customers_are_isolated_by_tenant()
     {
-        var id = (await RegisterAsync()).GetProperty("id").GetGuid();
+        var id = Id(await RegisterAsync());
         var otherTenant = factory.GraphQL(TestTokens.For(Guid.NewGuid(), TestTokens.AllCustomerPermissions));
 
         var result = await otherTenant.SendAsync(GetQuery, new { id });
@@ -245,7 +392,7 @@ public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<Cu
     {
         var readOnly = factory.GraphQL(TestTokens.For(_tenant, "customer:read"));
 
-        var result = await readOnly.SendAsync(RegisterMutation, RegisterInput());
+        var result = await readOnly.SendAsync(RegisterIndividual, IndividualInput());
 
         result.ErrorCode.Should().Be("AUTH_NOT_AUTHORIZED");
     }
@@ -291,17 +438,17 @@ public class CustomerGraphQLTests(CustomerApiFactory factory) : IClassFixture<Cu
     [Fact]
     public async Task Gateway_can_resolve_a_customer_reference()
     {
-        var id = (await RegisterAsync()).GetProperty("id").GetGuid();
+        var id = Id(await RegisterAsync());
 
         var result = await Admin.SendAsync(
             """
             query($representations: [_Any!]!) {
-              _entities(representations: $representations) { ... on Customer { id fullName } }
+              _entities(representations: $representations) { ... on Customer { id displayName customerNumber } }
             }
             """,
             new { representations = new[] { new { __typename = "Customer", id } } });
 
         result.HasErrors.Should().BeFalse(result.ToString());
-        result.Data("_entities")[0].GetProperty("fullName").GetString().Should().Be("Jane Doe");
+        result.Data("_entities")[0].GetProperty("displayName").GetString().Should().Be("Jane Doe");
     }
 }
