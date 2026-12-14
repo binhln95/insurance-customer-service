@@ -9,15 +9,30 @@ Other services refer to a customer only by its `id`. They never read this servic
 Requirements: the .NET SDK pinned in `global.json` (10.0.4xx, which builds the `net8.0` projects) and Docker. To call the API you also need `insurance-identity-service` running on `http://localhost:5007`: users sign in there, and this API trusts the tokens it signs.
 
 ```bash
-docker compose up --build                  # API on http://localhost:5001/graphql, Postgres on localhost:15432
+make up                                    # = docker compose up -d --build
+                                           # API on http://localhost:5001/graphql, Postgres on localhost:15432
 ```
 
 Or run the API from source against the compose database:
 
 ```bash
-docker compose up -d customer-db
-dotnet run --project src/CustomerService.Api      # http://localhost:5001/graphql/ (migrations run at startup)
+make run                                   # = docker compose up -d customer-db + dotnet run (migrations run at startup)
 ```
+
+`make help` lists every shortcut:
+
+| Command | What it does |
+|---|---|
+| `make up` / `make down` | Build and start the stack / stop it (data is kept) |
+| `make db` | Start only Postgres, for F5 or `dotnet run` |
+| `make logs` / `make ps` | Follow the API logs / show container status and health |
+| `make restart` / `make rebuild` | Restart the API container / rebuild its image without cache |
+| `make psql` | Open `psql` in the database container |
+| `make reset-db` | Delete all local data and start fresh (asks first) |
+| `make clean` | Remove containers, the data volume and the local image |
+| `make test` | Run unit and integration tests |
+
+Docker settings live in `.env`, which is optional: every value has a default. `make env` copies [.env.example](.env.example) to `.env`. It sets the host ports (`CUSTOMER_API_PORT`, `CUSTOMER_DB_PORT`), the local database credentials, `IDENTITY_AUTHORITY`, and `AUTH_DISABLED`. `AUTH_DISABLED` defaults to `true`; set it to `false` to require real tokens from Identity. The API container reports healthy once `/health/ready` answers, which means the database is reachable.
 
 > **Only the .NET 10 runtime installed?** The projects target `net8.0`. Set `DOTNET_ROLL_FORWARD=Major` to run them (and `dotnet ef`) on a newer runtime. The VS Code launch configuration and `launchSettings.json` already set it.
 
